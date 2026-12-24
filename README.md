@@ -32,10 +32,11 @@ game, create an account, and upload your own charts.
   and executable rejection.
 - **Moderation** — report button on every map; admin queue to hide/unhide/delete maps
   and resolve reports. Hidden maps 404 for the public.
-- **Seed catalog** — on first boot the library seeds itself (idempotently) with the
-  6 official K-pop starter sets (packaged from `seed_data/charts/`). Download counts
-  start at 0. (The game's built-in tutorials/original stages are not listed here;
-  legacy in-game seed rows from earlier versions are deleted automatically on boot.)
+- **Catalog contents** — the library starts empty; listings come from user uploads.
+  (Earlier versions seeded 6 official K-pop starter sets and, before that, the
+  game's built-in tutorials/originals. Those seeded rows are deleted automatically
+  on boot — matched by exact seed key, so user uploads are never touched. Starter
+  seeding can be re-enabled with `SEED_STARTER_CATALOG=1`, see below.)
 
 ## Architecture
 
@@ -56,7 +57,8 @@ SECRET_KEY=dev ADMIN_USERNAME=Cliftan python app.py
 # open http://127.0.0.1:5000
 ```
 
-Without `DATABASE_URL` it uses a local `biasbeat.db` SQLite file and seeds the catalog.
+Without `DATABASE_URL` it uses a local `biasbeat.db` SQLite file. The catalog
+starts empty unless `SEED_STARTER_CATALOG=1` is set.
 
 Tests:
 
@@ -71,7 +73,8 @@ python -m pytest tests/ -q
 |---|---|---|
 | `SECRET_KEY` | yes (prod) | Session signing key. Render generates one via `render.yaml`. |
 | `DATABASE_URL` | prod | Neon Postgres connection string. Unset = SQLite. |
-| `ADMIN_USERNAME` | recommended | The account with this username becomes admin on register/login and claims the seeded official listings. |
+| `ADMIN_USERNAME` | recommended | The account with this username becomes admin on register/login (and claims seeded listings if seeding is enabled). |
+| `SEED_STARTER_CATALOG` | no | Set to `1` to seed the 6 starter sets from `seed_data/charts/` on boot. Default off: seeded starter rows are deleted on boot instead. |
 | `SQLITE_PATH` | no | SQLite file location (local dev only). |
 | `PORT` | no | Port for `python app.py` (gunicorn/Render set their own). |
 
@@ -87,23 +90,26 @@ See `.env.example`.
    `ADMIN_USERNAME=Cliftan`).
 3. When prompted (or in the service's *Environment* tab), set **`DATABASE_URL`** to the
    Neon connection string from step 1.
-4. Deploy. First boot creates the schema and seeds the catalog automatically.
-5. Open the site, **register the username `Cliftan`** — that account becomes admin and
-   owns the seeded listings. Check `/admin` loads and a starter map downloads.
+4. Deploy. First boot creates the schema; the catalog starts empty (any legacy
+   seeded starter/in-game rows are deleted on boot).
+5. Open the site, **register the username `Cliftan`** — that account becomes admin.
+   Check `/admin` loads, then upload beatmaps to populate the catalog.
 
 Notes: Render's free tier sleeps after inactivity (first request takes ~30–60 s to wake).
 Neon's free Postgres does not expire. The production service was created from the
 public repo URL without a connected-repo webhook, so pushes to `main` do **not**
 auto-deploy — use Manual Deploy → Deploy latest commit in the Render dashboard.
 
-## Updating the starter packages with audio
+## Populating the catalog
 
-The 6 seeded starter sets are charts-only packages (no audio in the repo/seed).
-To give them their songs: register/log in as the admin (`Cliftan`, which claims
-the seeded listings), open each starter set, click **Replace package**, and upload
-the full `.biasbeatset` with the song inside. The listing keeps its id and counts;
-downloads then include the audio and the Preview button appears. No redeploy or
-database surgery needed.
+Upload `.biasbeatset` packages (with the song inside) through the site's Upload
+flow while logged in. Downloads then serve the exact uploaded package, audio
+included, and the Preview button appears on cards/pages. For an existing listing,
+the owner/admin **Replace package** action swaps the file in place, keeping the
+listing id and counts.
+
+The old seeded starter sets were charts-only and have been removed; they only
+come back if `SEED_STARTER_CATALOG=1` is set in the environment.
 
 ## Known limitations
 

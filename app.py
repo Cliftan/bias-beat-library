@@ -22,7 +22,7 @@ import io
 from db import DB
 from parsing import (CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
                      extract_package_audio, find_package_audio, parse_upload)
-from seed import RELEASE_URL, cleanup_ingame_listings, seed_catalog
+from seed import RELEASE_URL, seed_catalog
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
 DIFFICULTY_FILTERS = ["Trainee", "Debut", "Comeback", "Encore"]
@@ -63,8 +63,8 @@ class RateLimiter:
 def backfill_audio_metadata(db):
     """Fill has_audio/audio_* for rows stored before previews existed
     (audio_checked = 0) by inspecting the package blob. Charts-only
-    packages (including the 6 seeded starter sets) correctly end up
-    has_audio = 0. Idempotent; each row is inspected once."""
+    packages correctly end up has_audio = 0. Idempotent; each row is
+    inspected once."""
     rows = db.query(
         "SELECT id, file_blob FROM beatmaps WHERE audio_checked = 0")
     for row in rows:
@@ -91,6 +91,8 @@ def create_app(config=None):
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER_EXTERNAL_URL", "").startswith("https")),
         ADMIN_USERNAME=os.environ.get("ADMIN_USERNAME", ""),
+        # None = decide from SEED_STARTER_CATALOG env (default off).
+        SEED_STARTER_CATALOG=None,
         TESTING=False,
     )
     if config:
@@ -101,10 +103,10 @@ def create_app(config=None):
     app.extensions["db"] = db
     limiter = RateLimiter()
     db.init_schema()
-    cleanup_ingame_listings(db)
+    # Deletes legacy in-game rows always, and the seeded starter rows
+    # unless starter seeding is explicitly enabled (SEED_STARTER_CATALOG=1).
+    seed_catalog(db, include_starters=app.config.get("SEED_STARTER_CATALOG"))
     backfill_audio_metadata(db)
-    if app.config.get("SEED", True):
-        seed_catalog(db)
 
     # ---------- helpers ----------
     @app.before_request
@@ -162,7 +164,8 @@ def create_app(config=None):
             if not user["is_admin"]:
                 db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user["id"],))
                 user["is_admin"] = 1
-            # Claim the seeded official listings.
+            # Claim any seeded listings (only present if starter
+            # seeding was explicitly enabled).
             db.execute("UPDATE beatmaps SET owner_id = ? WHERE seed_key IS NOT NULL"
                        " AND owner_id IS NULL", (user["id"],))
 

@@ -18,11 +18,15 @@ from parsing import (UploadError, extract_package_audio,  # noqa: E402
 
 @pytest.fixture()
 def app(tmp_path):
+    # Most tests exercise catalog/download/preview against the seeded
+    # starter sets, so opt into seeding here. Production defaults to
+    # no seeding (SEED_STARTER_CATALOG unset); see the boot-cleanup tests.
     return create_app({
         "TESTING": True,
         "SECRET_KEY": "test-secret",
         "SQLITE_PATH": str(tmp_path / "test.db"),
         "ADMIN_USERNAME": "Cliftan",
+        "SEED_STARTER_CATALOG": True,
     })
 
 
@@ -138,8 +142,9 @@ def test_search_and_filters(client):
 
 
 def test_legacy_ingame_listings_cleaned_on_boot(client, app, tmp_path):
-    """Rows seeded by the old in-game catalog are deleted on boot;
-    starter sets and user uploads (seed_key NULL) survive."""
+    """Rows seeded by the old in-game catalog are deleted on boot.
+    Rebooting without starter seeding also removes the starter sets;
+    user uploads (seed_key NULL) survive."""
     db = app.extensions["db"]
     insert = ("INSERT INTO beatmaps (mapper_name, title, artist, category, tags,"
               " description, external_url, seed_key, created_at, updated_at)"
@@ -165,11 +170,71 @@ def test_legacy_ingame_listings_cleaned_on_boot(client, app, tmp_path):
     for bid in legacy_ids:
         assert client2.get(f"/beatmaps/{bid}").status_code == 404
     db2 = app2.extensions["db"]
-    assert db2.query_one("SELECT COUNT(*) AS n FROM beatmaps WHERE seed_key LIKE 'starter-%'")["n"] == 6
+    assert db2.query_one("SELECT COUNT(*) AS n FROM beatmaps WHERE seed_key LIKE 'starter-%'")["n"] == 0
     assert db2.query_one("SELECT title FROM beatmaps WHERE id = ?", (user_id,))["title"] == "User Map"
     assert db2.query_one("SELECT COUNT(*) AS n FROM difficulties d"
                          " LEFT JOIN beatmaps b ON b.id = d.beatmap_id WHERE b.id IS NULL")["n"] == 0
-    assert "7 results" in client2.get("/").data.decode()  # 6 starters + user map
+    assert "1 result" in client2.get("/").data.decode()  # only the user map
+
+
+def test_no_starter_seeding_by_default(tmp_path):
+    """Fresh DB with no SEED_STARTER_CATALOG: empty catalog, clean
+    empty state, and the old starter URLs 404."""
+    app = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                      "SQLITE_PATH": str(tmp_path / "fresh.db"),
+                      "ADMIN_USERNAME": "Cliftan"})
+    client = app.test_client()
+    html = client.get("/").data.decode()
+    assert "0 results" in html
+    assert "No beatmaps yet" in html
+    assert "Hype Boy" not in html
+    for bid in range(1, 7):
+        assert client.get(f"/beatmaps/{bid}").status_code == 404
+    db = app.extensions["db"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM beatmaps")["n"] == 0
+
+
+def test_starter_listings_cleaned_on_boot(app, tmp_path):
+    """Seeded starters (with difficulties/favourites/reports) are deleted
+    on a boot without starter seeding; a user upload survives, and a
+    second boot neither reseeds nor errors (idempotent)."""
+    db = app.extensions["db"]
+    starter_ids = [r["id"] for r in db.query(
+        "SELECT id FROM beatmaps WHERE seed_key LIKE 'starter-%' ORDER BY id")]
+    assert len(starter_ids) == 6
+    uid = db.insert(
+        "INSERT INTO users (username, username_lower, password_hash, created_at)"
+        " VALUES ('fan1', 'fan1', 'x', '2026-12-24')")
+    db.execute("INSERT INTO favourites (user_id, beatmap_id, created_at)"
+               " VALUES (?, ?, '2026-12-24')", (uid, starter_ids[0]))
+    db.execute("INSERT INTO reports (beatmap_id, reporter_id, reason, created_at)"
+               " VALUES (?, ?, 'test', '2026-12-24')", (starter_ids[0], uid))
+    user_id = db.insert(
+        "INSERT INTO beatmaps (mapper_name, title, artist, category, created_at, updated_at)"
+        " VALUES ('mapper1', 'Fresh Upload', 'Someone', 'Community',"
+        " '2026-12-24', '2026-12-24')")
+    db.execute("INSERT INTO difficulties (beatmap_id, name, keys) VALUES (?, 'Debut', 4)",
+               (user_id,))
+
+    for _ in range(2):  # second boot proves idempotence / no reseed
+        app2 = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                           "SQLITE_PATH": str(tmp_path / "test.db"),
+                           "ADMIN_USERNAME": "Cliftan"})
+        client2 = app2.test_client()
+        for bid in starter_ids:
+            assert client2.get(f"/beatmaps/{bid}").status_code == 404
+        assert client2.get(f"/beatmaps/{user_id}").status_code == 200
+        assert "1 result" in client2.get("/").data.decode()
+        db2 = app2.extensions["db"]
+        assert db2.query_one(
+            "SELECT COUNT(*) AS n FROM beatmaps WHERE seed_key IS NOT NULL")["n"] == 0
+        for table in ("difficulties", "favourites", "reports"):
+            assert db2.query_one(
+                f"SELECT COUNT(*) AS n FROM {table} t"
+                " LEFT JOIN beatmaps b ON b.id = t.beatmap_id"
+                " WHERE b.id IS NULL")["n"] == 0
+        assert db2.query_one("SELECT COUNT(*) AS n FROM favourites")["n"] == 0
+        assert db2.query_one("SELECT COUNT(*) AS n FROM reports")["n"] == 0
 
 
 def test_seed_download_increments(client, app):

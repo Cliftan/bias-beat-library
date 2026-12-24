@@ -57,8 +57,13 @@
 {% endif %}
 {% else %}
 <div class="empty">
+  {% if q or mode or category or difficulty %}
   <h2>No beatmaps found</h2>
   <p>Try a different search — or be the first to map it.</p>
+  {% else %}
+  <h2>No beatmaps yet</h2>
+  <p>The library is empty right now — be the first to share a stage.</p>
+  {% endif %}
   <a class="btn" href="{{ url_for('upload') }}">Upload a beatmap</a>
 </div>
 {% endif %}
