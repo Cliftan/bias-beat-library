@@ -12,6 +12,17 @@ game, create an account, and upload your own charts.
   sorting (featured/newest/downloads/favourites/hardest), pagination.
 - **Beatmap pages** — `/beatmaps/<id>` with difficulties, star ratings, note counts,
   BPM/length, download + favourite counts.
+- **Song previews** — when an uploaded package contains audio (mp3/ogg/wav/m4a),
+  its catalog card and beatmap page get a ▶ Preview button. Like osu!, playback
+  starts ~25% into the track and stops after 30 s (the full audio entry is served
+  from `GET /beatmaps/<id>/preview` with HTTP range support; the 30 s clip is
+  enforced by the player, since slicing an mp3 server-side without transcoding is
+  unreliable). Charts-only listings simply have no preview button.
+- **Replace package** — a listing's owner (or admin) can swap the file behind it
+  from the beatmap page or My maps, keeping the listing id, download/favourite
+  counts and favourites. Difficulties, BPM/length and preview audio are re-parsed
+  from the new file. Downloads always serve the exact stored package bytes, song
+  included when the package has one.
 - **Accounts** — register/login/logout, hashed passwords, CSRF-protected forms,
   mapper profiles at `/users/<username>`, favourites.
 - **Uploads** — `.biasbeatset`, `.biasbeat`, `.osz`, `.qp`, `.osu`, `.qua` (25 MB max).
@@ -81,18 +92,18 @@ See `.env.example`.
    owns the seeded listings. Check `/admin` loads and a starter map downloads.
 
 Notes: Render's free tier sleeps after inactivity (first request takes ~30–60 s to wake).
-Neon's free Postgres does not expire. Pushes to `main` auto-deploy.
+Neon's free Postgres does not expire. The production service was created from the
+public repo URL without a connected-repo webhook, so pushes to `main` do **not**
+auto-deploy — use Manual Deploy → Deploy latest commit in the Render dashboard.
 
-## Updating the starter packages with audio later
+## Updating the starter packages with audio
 
-The 6 starter sets currently package the charts from `seed_data/charts/`. When audio
-files are ready, either:
-
-- upload replacement `.biasbeatset` packages through the site as admin and hide/delete
-  the seeded copies, or
-- drop the audio into the seed packaging (`seed.py` / `parsing.build_biasbeatset`),
-  delete the seeded rows (`DELETE FROM beatmaps WHERE seed_key LIKE 'starter-%'`),
-  and redeploy — seeding recreates them with audio included.
+The 6 seeded starter sets are charts-only packages (no audio in the repo/seed).
+To give them their songs: register/log in as the admin (`Cliftan`, which claims
+the seeded listings), open each starter set, click **Replace package**, and upload
+the full `.biasbeatset` with the song inside. The listing keeps its id and counts;
+downloads then include the audio and the Preview button appears. No redeploy or
+database surgery needed.
 
 ## Known limitations
 

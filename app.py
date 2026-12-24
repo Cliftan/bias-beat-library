@@ -20,7 +20,8 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import io
 
 from db import DB
-from parsing import CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError, parse_upload
+from parsing import (CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
+                     extract_package_audio, find_package_audio, parse_upload)
 from seed import RELEASE_URL, cleanup_ingame_listings, seed_catalog
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
@@ -59,6 +60,28 @@ class RateLimiter:
         return True
 
 
+def backfill_audio_metadata(db):
+    """Fill has_audio/audio_* for rows stored before previews existed
+    (audio_checked = 0) by inspecting the package blob. Charts-only
+    packages (including the 6 seeded starter sets) correctly end up
+    has_audio = 0. Idempotent; each row is inspected once."""
+    rows = db.query(
+        "SELECT id, file_blob FROM beatmaps WHERE audio_checked = 0")
+    for row in rows:
+        audio = find_package_audio(bytes(row["file_blob"])) if row["file_blob"] else None
+        if audio:
+            db.execute(
+                "UPDATE beatmaps SET has_audio = 1, audio_name = ?, audio_mime = ?,"
+                " audio_size = ?, audio_checked = 1 WHERE id = ?",
+                (audio["name"], audio["mime"], audio["size"], row["id"]))
+        else:
+            db.execute(
+                "UPDATE beatmaps SET has_audio = 0, audio_name = NULL,"
+                " audio_mime = NULL, audio_size = 0, audio_checked = 1 WHERE id = ?",
+                (row["id"],))
+    return len(rows)
+
+
 def create_app(config=None):
     app = Flask(__name__)
     app.config.update(
@@ -79,6 +102,7 @@ def create_app(config=None):
     limiter = RateLimiter()
     db.init_schema()
     cleanup_ingame_listings(db)
+    backfill_audio_metadata(db)
     if app.config.get("SEED", True):
         seed_catalog(db)
 
@@ -249,6 +273,31 @@ def create_app(config=None):
                          mimetype=bm["content_type"] or "application/octet-stream",
                          as_attachment=True, download_name=bm["file_name"] or "beatmap.biasbeatset")
 
+    @app.route("/beatmaps/<int:bid>/preview")
+    def beatmap_preview(bid):
+        """Stream the song audio embedded in the uploaded package.
+
+        The full audio entry is served (byte-range slicing an mp3 into
+        a clip server-side is unreliable without transcoding); the
+        player UI starts ~25% in and stops after 30 seconds, like an
+        osu! preview. Only the stored audio entry is reachable.
+        """
+        bm = visible_or_404(db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,)))
+        if not bm["has_audio"] or not bm["audio_name"] or not bm["file_blob"]:
+            abort(404)
+        audio = extract_package_audio(bytes(bm["file_blob"]), bm["audio_name"])
+        if audio is None:
+            abort(404)
+        resp = send_file(io.BytesIO(audio),
+                         mimetype=bm["audio_mime"] or "application/octet-stream",
+                         as_attachment=False,
+                         download_name=os.path.basename(bm["audio_name"]),
+                         conditional=True, max_age=3600)
+        # Private: a hidden map's preview must not sit in shared caches.
+        resp.headers["Cache-Control"] = "private, max-age=3600"
+        resp.headers["Accept-Ranges"] = "bytes"
+        return resp
+
     # ---------- auth ----------
     @app.route("/register", methods=["GET", "POST"])
     def register():
@@ -364,15 +413,27 @@ def create_app(config=None):
             if category not in CATEGORIES:
                 category = "Community"
             ext = parsed["ext"]
+            audio = parsed.get("audio")
+            if audio is None and "audio" not in parsed:
+                # Pending upload parsed before previews existed.
+                audio = find_package_audio(bytes(pending["file_blob"]))
             bid = db.insert(
                 "INSERT INTO beatmaps (owner_id, mapper_name, title, artist, genre, category,"
                 " tags, description, bpm, length_sec, file_name, file_blob, file_size,"
-                " content_type, external_url, seed_key, hidden, downloads, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?)",
+                " content_type, has_audio, audio_name, audio_mime, audio_size,"
+                " audio_checked, external_url, seed_key, hidden, downloads,"
+                " created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
+                " NULL, NULL, 0, 0, ?, ?)",
                 (g.user["id"], g.user["username"], title, artist, genre, category, tags,
                  description, parsed["bpm"], parsed["length_sec"], pending["file_name"],
                  db.blob(bytes(pending["file_blob"])), len(pending["file_blob"]),
-                 CONTENT_TYPES.get(ext, "application/octet-stream"), now_iso(), now_iso()))
+                 CONTENT_TYPES.get(ext, "application/octet-stream"),
+                 1 if audio else 0,
+                 audio["name"] if audio else None,
+                 audio["mime"] if audio else None,
+                 audio["size"] if audio else 0,
+                 now_iso(), now_iso()))
             for d in parsed["difficulties"]:
                 db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
                            " note_count) VALUES (?, ?, ?, ?, ?)",
@@ -382,6 +443,61 @@ def create_app(config=None):
             return redirect(url_for("beatmap_detail", bid=bid))
         return render_template("confirm.html", parsed=parsed, token=token,
                                file_name=pending["file_name"])
+
+    @app.route("/beatmaps/<int:bid>/replace", methods=["GET", "POST"])
+    @login_required
+    def replace_package(bid):
+        """Swap the package file behind an existing listing (owner/admin).
+
+        Keeps the listing id, download/favourite counts and favourites;
+        file, BPM/length, difficulties and preview-audio metadata are
+        re-parsed from the new package. This is how a charts-only
+        listing gains its song: replace it with the audio package.
+        """
+        bm = visible_or_404(beatmap_row(bid))
+        if not (g.user["is_admin"] or g.user["id"] == bm["owner_id"]):
+            abort(403)
+        if request.method == "POST":
+            check_csrf()
+            if not limiter.allow(f"upload:{g.user['id']}", 20, 3600):
+                flash("Upload limit reached for now. Try again later.", "error")
+                return render_template("replace.html", bm=bm), 429
+            if not request.form.get("rights"):
+                flash("Please confirm you have the rights to share this content.", "error")
+                return render_template("replace.html", bm=bm)
+            file = request.files.get("file")
+            if not file or not file.filename:
+                flash("Choose a beatmap file to upload.", "error")
+                return render_template("replace.html", bm=bm)
+            data = file.read()
+            try:
+                parsed = parse_upload(file.filename, data)
+            except UploadError as exc:
+                flash(str(exc), "error")
+                return render_template("replace.html", bm=bm)
+            audio = parsed.get("audio")
+            db.execute(
+                "UPDATE beatmaps SET file_name = ?, file_blob = ?, file_size = ?,"
+                " content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
+                " audio_name = ?, audio_mime = ?, audio_size = ?, audio_checked = 1,"
+                " updated_at = ? WHERE id = ?",
+                (os.path.basename(file.filename), db.blob(data), len(data),
+                 CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
+                 parsed["bpm"], parsed["length_sec"],
+                 1 if audio else 0,
+                 audio["name"] if audio else None,
+                 audio["mime"] if audio else None,
+                 audio["size"] if audio else 0,
+                 now_iso(), bid))
+            db.execute("DELETE FROM difficulties WHERE beatmap_id = ?", (bid,))
+            for d in parsed["difficulties"]:
+                db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
+                           " note_count) VALUES (?, ?, ?, ?, ?)",
+                           (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
+            flash("Package replaced — downloads now include the new file"
+                  + (" with its song preview." if audio else "."), "ok")
+            return redirect(url_for("beatmap_detail", bid=bid))
+        return render_template("replace.html", bm=bm)
 
     # ---------- favourites / reports ----------
     @app.route("/beatmaps/<int:bid>/favourite", methods=["POST"])

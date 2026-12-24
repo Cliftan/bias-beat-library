@@ -50,11 +50,15 @@ def _now():
 def _insert(db, **kw):
     cols = ["owner_id", "mapper_name", "title", "artist", "genre", "category", "tags",
             "description", "bpm", "length_sec", "file_name", "file_blob", "file_size",
-            "content_type", "external_url", "seed_key", "hidden", "downloads",
+            "content_type", "has_audio", "audio_name", "audio_mime", "audio_size",
+            "audio_checked", "external_url", "seed_key", "hidden", "downloads",
             "created_at", "updated_at"]
+    # Seeded starter sets are charts-only packages: no preview audio.
     defaults = {"owner_id": None, "mapper_name": "Cliftan", "genre": "", "category": "Community",
                 "tags": "", "description": "", "bpm": 0, "length_sec": 0, "file_name": None,
                 "file_blob": None, "file_size": 0, "content_type": "application/octet-stream",
+                "has_audio": 0, "audio_name": None, "audio_mime": None, "audio_size": 0,
+                "audio_checked": 1,
                 "external_url": None, "hidden": 0, "downloads": 0}
     values = {**defaults, **kw, "created_at": _now(), "updated_at": _now()}
     if values["file_blob"] is not None:

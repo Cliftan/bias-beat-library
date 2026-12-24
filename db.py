@@ -117,6 +117,11 @@ class DB:
                 file_blob {blob},
                 file_size INTEGER NOT NULL DEFAULT 0,
                 content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                has_audio INTEGER NOT NULL DEFAULT 0,
+                audio_name TEXT,
+                audio_mime TEXT,
+                audio_size INTEGER NOT NULL DEFAULT 0,
+                audio_checked INTEGER NOT NULL DEFAULT 0,
                 external_url TEXT,
                 seed_key TEXT UNIQUE,
                 hidden INTEGER NOT NULL DEFAULT 0,
@@ -163,3 +168,32 @@ class DB:
             conn.commit()
         finally:
             conn.close()
+        self._migrate()
+
+    # Columns added after the first release; applied to existing
+    # databases (live Neon included) on boot. audio_checked=0 rows are
+    # backfilled by inspecting their stored package (see app.py).
+    _ADDED_COLUMNS = {
+        "beatmaps": {
+            "has_audio": "INTEGER NOT NULL DEFAULT 0",
+            "audio_name": "TEXT",
+            "audio_mime": "TEXT",
+            "audio_size": "INTEGER NOT NULL DEFAULT 0",
+            "audio_checked": "INTEGER NOT NULL DEFAULT 0",
+        },
+    }
+
+    def _existing_columns(self, table):
+        if self.is_postgres:
+            rows = self.query(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = ?", (table,))
+            return {r["column_name"] for r in rows}
+        return {r["name"] for r in self.query(f"PRAGMA table_info({table})")}
+
+    def _migrate(self):
+        for table, columns in self._ADDED_COLUMNS.items():
+            existing = self._existing_columns(table)
+            for name, decl in columns.items():
+                if name not in existing:
+                    self.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")

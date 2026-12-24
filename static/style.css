@@ -98,3 +98,15 @@ table.diffs th{color:var(--muted);font-size:.85rem}
 .report{margin-top:1rem}.report textarea{margin:.5rem 0}
 .prose{max-width:760px;margin:0 auto}
 footer{border-top:1px solid var(--border);padding:1.5rem;text-align:center;color:var(--muted)}
+.preview-btn{position:relative;display:inline-flex;align-items:center;gap:.45rem;overflow:hidden;
+  margin-top:.6rem;padding:.4rem .95rem .55rem;border-radius:999px;cursor:pointer;
+  border:1px solid var(--accent2);background:rgba(124,92,255,.14);color:var(--text);
+  font-weight:700;font-size:.9rem;font-family:inherit}
+.preview-btn:hover{border-color:var(--accent);background:rgba(255,79,163,.16)}
+.preview-btn:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.preview-btn.playing{border-color:var(--accent);background:rgba(255,79,163,.22)}
+.preview-btn.block{display:flex;width:100%;justify-content:center;margin:.6rem 0;padding:.6rem 1.3rem .75rem;font-size:1rem}
+.preview-icon{font-size:.8em;line-height:1}
+.preview-progress{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.12)}
+.preview-progress span{display:block;height:100%;width:0;
+  background:linear-gradient(90deg,var(--accent),var(--cyan));transition:width .2s linear}

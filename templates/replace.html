@@ -1,0 +1,17 @@
+{% extends "base.html" %}{% block title %}Replace package · {{ bm.title }} · Bias Beat Library{% endblock %}
+{% block content %}<section class="form-card wide"><h1>Replace package</h1>
+<p>Swap the file behind <strong>{{ bm.artist }} – {{ bm.title }}</strong>
+{% if bm.file_name %}(currently <code>{{ bm.file_name }}</code>){% endif %}.
+The listing, its download count and favourites stay exactly as they are —
+only the downloadable file changes. Upload the full package with the song
+inside and downloads (and the preview button) will include the audio.</p>
+<form method="post" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label class="dropzone">Drop the new beatmap package here or click to choose
+<input type="file" name="file" required accept=".biasbeatset,.biasbeat,.osz,.qp,.osu,.qua"></label>
+<label class="check"><input type="checkbox" name="rights" required>
+ I have the rights to share this content, and I agree to the
+ <a href="{{ url_for('terms') }}">upload rules</a>.</label>
+<button class="btn block" type="submit">Replace package</button></form>
+<p class="muted small"><a href="{{ url_for('beatmap_detail', bid=bm.id) }}">← Back to the beatmap</a></p>
+</section>{% endblock %}

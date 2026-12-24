@@ -1,14 +1,19 @@
+import hashlib
 import io
 import json
+import math
 import os
+import struct
 import sys
+import wave
 import zipfile
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app import create_app  # noqa: E402
-from parsing import UploadError, parse_upload  # noqa: E402
+from parsing import (UploadError, extract_package_audio,  # noqa: E402
+                     find_package_audio, parse_upload)
 
 
 @pytest.fixture()
@@ -55,6 +60,31 @@ def make_biasbeatset():
         zf.writestr("manifest.json", json.dumps(
             {"format": "biasbeat-set", "title": "Test Song", "artist": "Test Artist",
              "charts": ["debut.biasbeat", "encore.biasbeat"], "audio": None}))
+    return buf.getvalue()
+
+
+def make_wav(seconds=1.0, rate=8000):
+    """Tiny generated sine wav (no copyrighted audio in tests)."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        frames = b"".join(
+            struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / rate)))
+            for i in range(int(seconds * rate)))
+        wf.writeframes(frames)
+    return buf.getvalue()
+
+
+def make_biasbeatset_with_audio(audio=None, audio_name="song.wav"):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("debut.biasbeat", make_biasbeat())
+        zf.writestr(audio_name, audio if audio is not None else make_wav())
+        zf.writestr("manifest.json", json.dumps(
+            {"format": "biasbeat-set", "title": "Test Song", "artist": "Test Artist",
+             "charts": ["debut.biasbeat"], "audio": audio_name}))
     return buf.getvalue()
 
 
@@ -273,6 +303,202 @@ def test_delete_own_upload_only(client, app):
                                  "password": "password123"})
     client.post(f"/beatmaps/{bid}/delete", data={"csrf_token": csrf(client)})
     assert client.get(f"/beatmaps/{bid}").status_code == 404
+
+
+# ---------- song previews ----------
+
+def test_preview_for_package_with_audio(client, app):
+    register(client)
+    wav = make_wav()
+    package = make_biasbeatset_with_audio(wav)
+    bid = upload_and_publish(client, package, "with-audio.biasbeatset")
+    # Download serves the exact uploaded package bytes, audio included.
+    resp = client.get(f"/beatmaps/{bid}/download")
+    assert resp.status_code == 200
+    assert hashlib.sha256(resp.data).hexdigest() == \
+        hashlib.sha256(package).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(resp.data)) as zf:
+        assert zf.read("song.wav") == wav
+    db = app.extensions["db"]
+    row = db.query_one("SELECT has_audio, audio_name, audio_mime, audio_size"
+                       " FROM beatmaps WHERE id = ?", (bid,))
+    assert row["has_audio"] == 1 and row["audio_name"] == "song.wav"
+    assert row["audio_mime"] == "audio/wav" and row["audio_size"] == len(wav)
+    # Preview button on detail page and catalog card.
+    detail = client.get(f"/beatmaps/{bid}").data.decode()
+    assert "preview-btn" in detail and f"/beatmaps/{bid}/preview" in detail
+    assert "preview-btn" in client.get("/").data.decode()
+    # Endpoint serves the embedded audio with range support.
+    resp = client.get(f"/beatmaps/{bid}/preview")
+    assert resp.status_code == 200
+    assert resp.content_type.startswith("audio/wav")
+    assert resp.data == wav
+    assert resp.headers.get("Accept-Ranges") == "bytes"
+    resp = client.get(f"/beatmaps/{bid}/preview",
+                      headers={"Range": "bytes=0-99"})
+    assert resp.status_code == 206
+    assert resp.data == wav[:100]
+    assert resp.headers["Content-Range"] == f"bytes 0-99/{len(wav)}"
+
+
+def test_no_preview_for_charts_only(client, app):
+    # Seeded starter sets are charts-only: no button, preview 404s.
+    db = app.extensions["db"]
+    starter = db.query_one(
+        "SELECT id, has_audio FROM beatmaps WHERE seed_key LIKE 'starter-%' LIMIT 1")
+    assert starter["has_audio"] == 0
+    assert "preview-btn" not in client.get("/").data.decode()
+    assert client.get(f"/beatmaps/{starter['id']}/preview").status_code == 404
+    # Same for a charts-only user upload and a single-chart upload.
+    register(client)
+    bid = upload_and_publish(client, make_biasbeatset(), "charts-only.biasbeatset")
+    assert "preview-btn" not in client.get(f"/beatmaps/{bid}").data.decode()
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 404
+    bid = upload_and_publish(client, make_biasbeat(), "single.biasbeat")
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 404
+
+
+def test_preview_hidden_map_blocked_for_public(client):
+    register(client, username="audiomapper")
+    bid = upload_and_publish(client, make_biasbeatset_with_audio(),
+                             "hidden-audio.biasbeatset")
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 200
+    client.post("/logout", data={"csrf_token": csrf(client)})
+    register(client, username="Cliftan")  # admin
+    client.post(f"/admin/beatmaps/{bid}/toggle-hidden",
+                data={"csrf_token": csrf(client)})
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 200  # admin
+    client.post("/logout", data={"csrf_token": csrf(client)})
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 404  # public
+
+
+def test_audio_backfill_on_boot(client, app, tmp_path):
+    """A row stored before previews existed (audio_checked=0) gets its
+    audio metadata filled in by inspecting the blob on next boot."""
+    db = app.extensions["db"]
+    package = make_biasbeatset_with_audio()
+    bid = db.insert(
+        "INSERT INTO beatmaps (mapper_name, title, artist, category, file_name,"
+        " file_blob, file_size, content_type, created_at, updated_at)"
+        " VALUES ('mapper1', 'Legacy Audio', 'Someone', 'Community', 'legacy.biasbeatset',"
+        " ?, ?, 'application/zip', '2026-12-24', '2026-12-24')",
+        (db.blob(package), len(package)))
+    assert db.query_one("SELECT has_audio FROM beatmaps WHERE id = ?",
+                        (bid,))["has_audio"] == 0
+    app2 = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                       "SQLITE_PATH": str(tmp_path / "test.db"),
+                       "ADMIN_USERNAME": "Cliftan"})
+    row = app2.extensions["db"].query_one(
+        "SELECT has_audio, audio_name, audio_checked FROM beatmaps WHERE id = ?",
+        (bid,))
+    assert row["has_audio"] == 1 and row["audio_name"] == "song.wav"
+    assert row["audio_checked"] == 1
+    assert app2.test_client().get(f"/beatmaps/{bid}/preview").status_code == 200
+
+
+def test_find_package_audio_units():
+    # Manifest-declared audio wins over a larger hitsound.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("chart.biasbeat", make_biasbeat())
+        zf.writestr("song.mp3", b"x" * 1000)
+        zf.writestr("hitsound.wav", b"y" * 5000)
+        zf.writestr("manifest.json", json.dumps({"audio": "song.mp3"}))
+    audio = find_package_audio(buf.getvalue())
+    assert audio == {"name": "song.mp3", "mime": "audio/mpeg", "size": 1000}
+    # Without a manifest, the largest audio entry wins.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("chart.osu", "x")
+        zf.writestr("small.mp3", b"x" * 10)
+        zf.writestr("big.ogg", b"y" * 999)
+    assert find_package_audio(buf.getvalue())["name"] == "big.ogg"
+    # Traversal entries are never selected; charts-only has no audio.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("../evil.mp3", b"x" * 100)
+        zf.writestr("chart.biasbeat", make_biasbeat())
+    assert find_package_audio(buf.getvalue()) is None
+    assert find_package_audio(make_biasbeatset()) is None
+    assert find_package_audio(b"not a zip") is None
+    # Extraction only ever serves the named audio entry.
+    package = make_biasbeatset_with_audio()
+    assert extract_package_audio(package, "song.wav") == make_wav()
+    assert extract_package_audio(package, "manifest.json") is None
+    assert extract_package_audio(package, "../song.wav") is None
+    assert extract_package_audio(package, "missing.mp3") is None
+    # parse_upload surfaces audio metadata for packages only.
+    assert parse_upload("a.biasbeatset", package)["audio"]["name"] == "song.wav"
+    assert parse_upload("a.biasbeat", make_biasbeat())["audio"] is None
+
+
+def replace(client, bid, data, filename="new.biasbeatset", rights=True):
+    form = {"csrf_token": csrf(client), "file": (io.BytesIO(data), filename)}
+    if rights:
+        form["rights"] = "on"
+    return client.post(f"/beatmaps/{bid}/replace", data=form,
+                       content_type="multipart/form-data")
+
+
+def test_replace_package_adds_audio_preserving_counts(client, app):
+    register(client, username="replacer")
+    bid = upload_and_publish(client, make_biasbeatset(), "charts-only.biasbeatset")
+    client.get(f"/beatmaps/{bid}/download")  # downloads = 1
+    client.post(f"/beatmaps/{bid}/favourite", data={"csrf_token": csrf(client)})
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 404
+
+    # Rights attestation is required; nothing changes without it.
+    resp = replace(client, bid, make_biasbeatset_with_audio(), rights=False)
+    assert resp.status_code == 200
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 404
+
+    wav = make_wav()
+    package = make_biasbeatset_with_audio(wav)
+    resp = replace(client, bid, package, "with-audio.biasbeatset")
+    assert resp.status_code == 302
+    assert resp.headers["Location"].endswith(f"/beatmaps/{bid}")
+    db = app.extensions["db"]
+    row = db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,))
+    assert row["has_audio"] == 1 and row["audio_name"] == "song.wav"
+    assert row["downloads"] == 1  # count preserved across replace
+    assert db.query_one("SELECT COUNT(*) AS n FROM favourites WHERE beatmap_id = ?",
+                        (bid,))["n"] == 1
+    # Difficulties re-parsed from the new package (2 -> 1).
+    assert db.query_one("SELECT COUNT(*) AS n FROM difficulties WHERE beatmap_id = ?",
+                        (bid,))["n"] == 1
+    # Preview works and the download is the new package, song included.
+    assert client.get(f"/beatmaps/{bid}/preview").data == wav
+    assert "preview-btn" in client.get(f"/beatmaps/{bid}").data.decode()
+    resp = client.get(f"/beatmaps/{bid}/download")
+    assert resp.data == package
+    with zipfile.ZipFile(io.BytesIO(resp.data)) as zf:
+        assert zf.read("song.wav") == wav
+
+
+def test_replace_package_permissions_and_admin_seed_swap(client, app):
+    register(client, username="owner2")
+    bid = upload_and_publish(client, make_biasbeatset(), "mine.biasbeatset")
+    client.post("/logout", data={"csrf_token": csrf(client)})
+    register(client, username="intruder")
+    assert client.get(f"/beatmaps/{bid}/replace").status_code == 403
+    assert replace(client, bid, make_biasbeatset_with_audio()).status_code == 403
+    assert client.get(f"/beatmaps/{bid}/preview").status_code == 404
+    client.post("/logout", data={"csrf_token": csrf(client)})
+
+    # Admin (Cliftan) claims the seeded starters and can swap a
+    # charts-only starter for the audio package in place.
+    register(client, username="Cliftan")
+    db = app.extensions["db"]
+    starter = db.query_one(
+        "SELECT id FROM beatmaps WHERE seed_key LIKE 'starter-%' LIMIT 1")["id"]
+    assert client.get(f"/beatmaps/{starter}/preview").status_code == 404
+    resp = replace(client, starter, make_biasbeatset_with_audio(),
+                   "starter-with-audio.biasbeatset")
+    assert resp.status_code == 302
+    assert client.get(f"/beatmaps/{starter}/preview").status_code == 200
+    with zipfile.ZipFile(io.BytesIO(
+            client.get(f"/beatmaps/{starter}/download").data)) as zf:
+        assert "song.wav" in zf.namelist()
 
 
 def test_pages_and_health(client):

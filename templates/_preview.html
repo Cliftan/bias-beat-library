@@ -1,0 +1,9 @@
+{# Song preview button — only rendered when the package contains audio. #}
+<button type="button" class="preview-btn{{ ' ' + preview_class if preview_class }}"
+        data-preview="{{ url_for('beatmap_preview', bid=bm.id) }}"
+        data-title="{{ bm.title }}"
+        aria-label="Play preview of {{ bm.title }}" aria-pressed="false">
+  <span class="preview-icon" aria-hidden="true">▶</span>
+  <span class="preview-label">Preview</span>
+  <span class="preview-progress" aria-hidden="true"><span></span></span>
+</button>

@@ -35,6 +35,9 @@
       <dt>Favourites</dt><dd>{{ bm.fav_count }}</dd>
       <dt>Uploaded</dt><dd>{{ bm.created_at[:10] }}</dd>
     </dl>
+    {% if bm.has_audio %}
+      {% set preview_class = "block" %}{% include "_preview.html" %}
+    {% endif %}
     {% if bm.file_name %}
       <a class="btn block" href="{{ url_for('beatmap_download', bid=bm.id) }}">⬇ Download beatmap</a>
       <p class="muted small">{{ bm.file_name }} · {{ (bm.file_size / 1024)|round|int }} KB<br>
@@ -56,6 +59,9 @@
       </details>
     {% else %}
       <p class="muted small"><a href="{{ url_for('login') }}">Log in</a> to favourite or report.</p>
+    {% endif %}
+    {% if current_user and (current_user.is_admin or current_user.id == bm.owner_id) %}
+      <a class="btn ghost block" href="{{ url_for('replace_package', bid=bm.id) }}">Replace package</a>
     {% endif %}
     {% if current_user and current_user.is_admin %}
       <form method="post" action="{{ url_for('toggle_hidden', bid=bm.id) }}">

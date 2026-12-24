@@ -18,5 +18,6 @@
       {% endfor %}
     </p>
     <p class="stats">⬇ {{ bm.downloads }} · ♥ {{ bm.fav_count }}</p>
+    {% if bm.has_audio %}{% include "_preview.html" %}{% endif %}
   </div>
 </article>

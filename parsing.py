@@ -27,6 +27,14 @@ CONTENT_TYPES = {
     ".osu": "text/plain; charset=utf-8",
     ".qua": "text/yaml; charset=utf-8",
 }
+# Audio entries inside a package that can power the library's song
+# preview player. Only these extensions are ever extracted/served.
+AUDIO_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+}
 
 
 class UploadError(ValueError):
@@ -184,6 +192,88 @@ def _is_traversal(name):
     return name.startswith(("/", "\\")) or ".." in parts or ":" in parts[0]
 
 
+def _audio_entry_info(info):
+    ext = os.path.splitext(info.filename)[1].lower()
+    return {"name": info.filename, "mime": AUDIO_TYPES[ext],
+            "size": info.file_size}
+
+
+def _manifest_audio_name(zf, infos):
+    """Audio filename declared by a .biasbeatset manifest.json, if any."""
+    for info in infos:
+        if os.path.basename(info.filename).lower() != "manifest.json":
+            continue
+        if _is_traversal(info.filename) or info.file_size > 1024 * 1024:
+            continue
+        try:
+            manifest = json.loads(zf.read(info).decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+        audio = manifest.get("audio") if isinstance(manifest, dict) else None
+        if isinstance(audio, dict):
+            audio = audio.get("file") or audio.get("filename") or audio.get("name")
+        return audio if isinstance(audio, str) and audio else None
+    return None
+
+
+def find_package_audio(data):
+    """Locate the preview audio entry inside a package zip.
+
+    Returns {"name", "mime", "size"} or None. Prefers the audio file
+    declared in manifest.json; otherwise the largest audio entry (the
+    song, not a hitsound). Unsafe paths are never selected. Never
+    raises — a package we cannot inspect simply has no preview.
+    """
+    if not data or data[:2] != b"PK":
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        infos = zf.infolist()
+    except Exception:
+        return None
+    if len(infos) > MAX_ZIP_ENTRIES:
+        return None
+    candidates = []
+    for info in infos:
+        name = info.filename
+        if name.endswith("/") or _is_traversal(name):
+            continue
+        if os.path.splitext(name)[1].lower() in AUDIO_TYPES and info.file_size > 0:
+            candidates.append(info)
+    if not candidates:
+        return None
+    declared = _manifest_audio_name(zf, infos)
+    if declared:
+        for info in candidates:
+            if info.filename == declared or \
+                    os.path.basename(info.filename) == os.path.basename(declared):
+                return _audio_entry_info(info)
+    return _audio_entry_info(max(candidates, key=lambda i: i.file_size))
+
+
+def extract_package_audio(data, entry_name):
+    """Extract exactly the named audio entry from a package, or None.
+
+    Only the stored audio entry is ever served — arbitrary zip entries
+    are not reachable through this function.
+    """
+    if not data or not entry_name or _is_traversal(entry_name):
+        return None
+    if os.path.splitext(entry_name)[1].lower() not in AUDIO_TYPES:
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        info = zf.getinfo(entry_name)
+    except Exception:
+        return None
+    if info.file_size > MAX_UNCOMPRESSED:
+        return None
+    try:
+        return zf.read(info)
+    except Exception:
+        return None
+
+
 def _parse_package(data, ext):
     if data[:2] != b"PK":
         raise UploadError("That package is not a valid zip file.")
@@ -221,7 +311,9 @@ def parse_upload(filename, data):
     """Validate an uploaded file and extract catalog metadata.
 
     Returns dict: title, artist, mapper, genre, tags, bpm, length_sec,
-    difficulties [ {name, keys, star_rating, note_count} ], ext.
+    difficulties [ {name, keys, star_rating, note_count} ], ext, and
+    audio ({"name", "mime", "size"} for packages containing a song
+    file, else None — single charts never carry audio).
     Raises UploadError with a user-facing message.
     """
     if not data:
@@ -246,6 +338,7 @@ def parse_upload(filename, data):
         "length_sec": max((c["length_sec"] for c in charts), default=0),
         "difficulties": [c["difficulty"] for c in charts],
         "ext": ext,
+        "audio": find_package_audio(data) if ext in PACKAGE_EXTS else None,
     }
 
 

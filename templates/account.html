@@ -2,11 +2,12 @@
 {% block content %}<h1>My maps</h1>
 <p><a class="btn" href="{{ url_for('upload') }}">⬆ Upload a beatmap</a>
 <a class="btn ghost" href="{{ url_for('profile', username=current_user.username) }}">View public profile</a></p>
-{% if maps %}<table class="diffs"><tr><th>Title</th><th>Category</th><th>Downloads</th><th>Status</th><th></th></tr>
+{% if maps %}<table class="diffs"><tr><th>Title</th><th>Category</th><th>Downloads</th><th>Status</th><th></th><th></th></tr>
 {% for bm in maps %}<tr>
 <td><a href="{{ url_for('beatmap_detail', bid=bm.id) }}">{{ bm.artist }} – {{ bm.title }}</a></td>
 <td>{{ bm.category }}</td><td>{{ bm.downloads }}</td>
 <td>{{ 'Hidden' if bm.hidden else 'Live' }}</td>
+<td><a href="{{ url_for('replace_package', bid=bm.id) }}">Replace package</a></td>
 <td><form method="post" action="{{ url_for('delete_beatmap', bid=bm.id) }}"
  onsubmit="return confirm('Delete this beatmap permanently?')">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
