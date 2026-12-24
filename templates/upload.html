@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block title %}Upload · Bias Beat Library{% endblock %}
+{% block content %}<section class="form-card wide"><h1>Upload a beatmap</h1>
+<p>Accepted: <code>.biasbeatset</code>, <code>.biasbeat</code>, <code>.osz</code>, <code>.qp</code>,
+<code>.osu</code>, <code>.qua</code> — up to 25 MB. We'll read the title, artist, BPM and
+difficulties from the file; you confirm the details on the next step.</p>
+<form method="post" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label class="dropzone">Drop your beatmap file here or click to choose
+<input type="file" name="file" required accept=".biasbeatset,.biasbeat,.osz,.qp,.osu,.qua"></label>
+<button class="btn block" type="submit">Continue</button></form>
+<p class="muted small">Only upload content you have the rights to share. See the
+<a href="{{ url_for('terms') }}">upload rules</a>.</p></section>{% endblock %}

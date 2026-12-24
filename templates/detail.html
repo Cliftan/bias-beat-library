@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{{ bm.artist }} – {{ bm.title }} · Bias Beat Library{% endblock %}
+{% block content %}
+<section class="detail-head cover" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+  <span class="cover-title big">{{ bm.title }}</span>
+  <span class="cover-artist">{{ bm.artist }}</span>
+  {% if bm.external_url and not bm.file_name %}<span class="badge">In game</span>{% endif %}
+  {% if bm.hidden %}<span class="badge danger">Hidden by moderation</span>{% endif %}
+</section>
+
+<div class="detail-grid">
+  <div>
+    <h1>{{ bm.title }}</h1>
+    <p class="artist">{{ bm.artist }} · mapped by
+      {% if bm.owner_id %}<a href="{{ url_for('profile', username=bm.mapper_name) }}">{{ bm.mapper_name }}</a>
+      {% else %}{{ bm.mapper_name }}{% endif %}</p>
+    {% if bm.description %}<p>{{ bm.description }}</p>{% endif %}
+    <h2>Difficulties</h2>
+    <table class="diffs">
+      <tr><th>Difficulty</th><th>Mode</th><th>Rating</th><th>Notes</th></tr>
+      {% for d in bm.difficulties %}
+      <tr><td>{{ d.name }}</td><td>{{ d.key_count }}K</td>
+          <td>{% if d.star_rating %}★ {{ '%.2f'|format(d.star_rating) }}{% else %}—{% endif %}</td>
+          <td>{{ d.note_count or '—' }}</td></tr>
+      {% endfor %}
+    </table>
+    {% if bm.tags %}<p class="muted">Tags: {{ bm.tags }}</p>{% endif %}
+  </div>
+  <aside class="panel">
+    <dl>
+      <dt>Category</dt><dd>{{ bm.category }}</dd>
+      {% if bm.genre %}<dt>Genre</dt><dd>{{ bm.genre }}</dd>{% endif %}
+      {% if bm.bpm %}<dt>BPM</dt><dd>{{ bm.bpm|round|int }}</dd>{% endif %}
+      {% if bm.length_sec %}<dt>Length</dt><dd>{{ fmt_length(bm.length_sec) }}</dd>{% endif %}
+      <dt>Downloads</dt><dd>{{ bm.downloads }}</dd>
+      <dt>Favourites</dt><dd>{{ bm.fav_count }}</dd>
+      <dt>Uploaded</dt><dd>{{ bm.created_at[:10] }}</dd>
+    </dl>
+    {% if bm.file_name %}
+      <a class="btn block" href="{{ url_for('beatmap_download', bid=bm.id) }}">⬇ Download beatmap</a>
+      <p class="muted small">{{ bm.file_name }} · {{ (bm.file_size / 1024)|round|int }} KB<br>
+      Double-click the file or drag it into Bias Beat to import.</p>
+    {% else %}
+      <a class="btn block" href="{{ url_for('beatmap_download', bid=bm.id) }}" rel="noopener">⬇ Get Bias Beat</a>
+      <p class="muted small">This stage is included with the game.</p>
+    {% endif %}
+    {% if current_user %}
+      <form method="post" action="{{ url_for('favourite', bid=bm.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn ghost block" type="submit">{{ '♥ Favourited' if is_fav else '♡ Favourite' }}</button>
+      </form>
+      <details class="report">
+        <summary>Report this beatmap</summary>
+        <form method="post" action="{{ url_for('report', bid=bm.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <textarea name="reason" required maxlength="1000"
+            placeholder="Copyright concern, broken file, inappropriate content…"></textarea>
+          <button class="btn small" type="submit">Send report</button>
+        </form>
+      </details>
+    {% else %}
+      <p class="muted small"><a href="{{ url_for('login') }}">Log in</a> to favourite or report.</p>
+    {% endif %}
+    {% if current_user and current_user.is_admin %}
+      <form method="post" action="{{ url_for('toggle_hidden', bid=bm.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn ghost block" type="submit">{{ 'Unhide' if bm.hidden else 'Hide (admin)' }}</button>
+      </form>
+    {% endif %}
+  </aside>
+</div>
+{% endblock %}

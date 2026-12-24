@@ -1,0 +1,23 @@
+<article class="card">
+  <a class="cover" href="{{ url_for('beatmap_detail', bid=bm.id) }}"
+     style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+    <span class="cover-title">{{ bm.title }}</span>
+    <span class="cover-artist">{{ bm.artist }}</span>
+    {% if bm.external_url and not bm.file_name %}<span class="badge">In game</span>{% endif %}
+    {% if bm.hidden %}<span class="badge danger">Hidden</span>{% endif %}
+  </a>
+  <div class="card-body">
+    <h3><a href="{{ url_for('beatmap_detail', bid=bm.id) }}">{{ bm.title }}</a></h3>
+    <p class="artist">{{ bm.artist }} · mapped by
+      {% if bm.owner_id %}<a href="{{ url_for('profile', username=bm.mapper_name) }}">{{ bm.mapper_name }}</a>
+      {% else %}{{ bm.mapper_name }}{% endif %}</p>
+    <p class="meta">{{ bm.category }}{% if bm.bpm %} · {{ bm.bpm|round|int }} BPM{% endif %}
+      {% if bm.length_sec %} · {{ fmt_length(bm.length_sec) }}{% endif %}</p>
+    <p class="chips">
+      {% for d in bm.difficulties %}
+        <span class="chip">{{ d.name }} {{ d.key_count }}K{% if d.star_rating %} ★{{ '%.2f'|format(d.star_rating) }}{% endif %}</span>
+      {% endfor %}
+    </p>
+    <p class="stats">⬇ {{ bm.downloads }} · ♥ {{ bm.fav_count }}</p>
+  </div>
+</article>

@@ -1,0 +1,165 @@
+"""Dual database layer: Postgres (DATABASE_URL set) or SQLite.
+
+All SQL in the app is written with ``?`` placeholders and a small
+portable subset; this module translates for psycopg when needed.
+Rows are returned as plain dicts on both backends.
+"""
+import os
+import sqlite3
+
+
+class DB:
+    def __init__(self, database_url=None, sqlite_path=None):
+        self.database_url = database_url or os.environ.get("DATABASE_URL") or None
+        self.sqlite_path = sqlite_path or os.environ.get(
+            "SQLITE_PATH", os.path.join(os.path.dirname(__file__), "biasbeat.db"))
+        self.is_postgres = bool(self.database_url)
+
+    def connect(self):
+        if self.is_postgres:
+            import psycopg
+            from psycopg.rows import dict_row
+            url = self.database_url
+            if url.startswith("postgres://"):
+                url = "postgresql://" + url[len("postgres://"):]
+            return psycopg.connect(url, row_factory=dict_row)
+        conn = sqlite3.connect(self.sqlite_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _sql(self, sql):
+        if self.is_postgres:
+            return sql.replace("?", "%s")
+        return sql
+
+    @staticmethod
+    def _rows(cursor):
+        out = []
+        for row in cursor.fetchall():
+            d = dict(row)
+            for k, v in d.items():
+                if isinstance(v, memoryview):
+                    d[k] = v.tobytes()
+            out.append(d)
+        return out
+
+    def query(self, sql, params=()):
+        conn = self.connect()
+        try:
+            cur = conn.execute(self._sql(sql), tuple(params))
+            return self._rows(cur)
+        finally:
+            conn.close()
+
+    def query_one(self, sql, params=()):
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def execute(self, sql, params=()):
+        """Run a write; returns last inserted id when available."""
+        conn = self.connect()
+        try:
+            cur = conn.execute(self._sql(sql), tuple(params))
+            conn.commit()
+            return cur.lastrowid if not self.is_postgres else None
+        finally:
+            conn.close()
+
+    def insert(self, sql, params=()):
+        """INSERT ... and return the new row id on both backends."""
+        conn = self.connect()
+        try:
+            if self.is_postgres:
+                cur = conn.execute(self._sql(sql) + " RETURNING id", tuple(params))
+                new_id = cur.fetchone()["id"]
+            else:
+                cur = conn.execute(sql, tuple(params))
+                new_id = cur.lastrowid
+            conn.commit()
+            return new_id
+        finally:
+            conn.close()
+
+    def blob(self, data):
+        if data is None:
+            return None
+        if self.is_postgres:
+            import psycopg
+            return psycopg.Binary(data)
+        return sqlite3.Binary(data)
+
+    def init_schema(self):
+        pk = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        blob = "BYTEA" if self.is_postgres else "BLOB"
+        statements = [
+            f"""CREATE TABLE IF NOT EXISTS users (
+                id {pk},
+                username TEXT NOT NULL,
+                username_lower TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )""",
+            f"""CREATE TABLE IF NOT EXISTS beatmaps (
+                id {pk},
+                owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                mapper_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL DEFAULT '',
+                genre TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'Community',
+                tags TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                bpm REAL NOT NULL DEFAULT 0,
+                length_sec INTEGER NOT NULL DEFAULT 0,
+                file_name TEXT,
+                file_blob {blob},
+                file_size INTEGER NOT NULL DEFAULT 0,
+                content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                external_url TEXT,
+                seed_key TEXT UNIQUE,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                downloads INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""",
+            f"""CREATE TABLE IF NOT EXISTS difficulties (
+                id {pk},
+                beatmap_id INTEGER NOT NULL REFERENCES beatmaps(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                keys INTEGER NOT NULL DEFAULT 4,
+                star_rating REAL NOT NULL DEFAULT 0,
+                note_count INTEGER NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE IF NOT EXISTS favourites (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                beatmap_id INTEGER NOT NULL REFERENCES beatmaps(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, beatmap_id)
+            )""",
+            f"""CREATE TABLE IF NOT EXISTS reports (
+                id {pk},
+                beatmap_id INTEGER NOT NULL REFERENCES beatmaps(id) ON DELETE CASCADE,
+                reporter_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL
+            )""",
+            f"""CREATE TABLE IF NOT EXISTS pending_uploads (
+                id {pk},
+                token TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                file_name TEXT NOT NULL,
+                file_blob {blob} NOT NULL,
+                parsed_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""",
+        ]
+        conn = self.connect()
+        try:
+            for stmt in statements:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()

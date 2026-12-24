@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Bias Beat Beatmap Library{% endblock %}</title>
+<meta name="description" content="Browse, download and share beatmaps for Bias Beat, the K-pop rhythm game.">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="nav">
+  <a class="logo" href="{{ url_for('index') }}">💜 Bias&nbsp;Beat <span>Library</span></a>
+  <nav>
+    <a href="{{ url_for('index') }}">Beatmaps</a>
+    <a href="{{ url_for('index', category='Tutorials') }}">Tutorials</a>
+    <a href="{{ release_url }}" rel="noopener">Download Game</a>
+    <a href="https://github.com/Cliftan/bias-beat" rel="noopener">GitHub</a>
+    {% if current_user %}
+      <a class="btn small" href="{{ url_for('upload') }}">⬆ Upload</a>
+      <a href="{{ url_for('profile', username=current_user.username) }}">{{ current_user.username }}</a>
+      <a href="{{ url_for('account') }}">My maps</a>
+      {% if current_user.is_admin %}<a href="{{ url_for('admin') }}">Admin</a>{% endif %}
+      <form method="post" action="{{ url_for('logout') }}" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="linkbtn" type="submit">Log out</button>
+      </form>
+    {% else %}
+      <a href="{{ url_for('login') }}">Log in</a>
+      <a class="btn small" href="{{ url_for('register') }}">Sign up</a>
+    {% endif %}
+  </nav>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+{% endwith %}
+
+<main>{% block content %}{% endblock %}</main>
+
+<footer>
+  <p>Bias Beat Beatmap Library · <a href="{{ url_for('terms') }}">Upload rules &amp; copyright</a> ·
+     <a href="https://github.com/Cliftan/bias-beat-library" rel="noopener">Source</a> ·
+     <a href="{{ release_url }}" rel="noopener">Get the game</a></p>
+  <p class="muted">Beatmaps are shared by their mappers. Only upload content you have the rights to share.</p>
+</footer>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

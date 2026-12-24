@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <div class="highway" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+  <h1>Find your next stage.</h1>
+  <p>Beatmaps for <strong>Bias Beat</strong> — the K-pop rhythm game. Download a map,
+     double-click it, and it imports straight into the game.</p>
+  <form class="search" method="get" action="{{ url_for('index') }}">
+    <input type="search" name="q" value="{{ q }}" placeholder="Search title, artist, mapper, tags…" aria-label="Search beatmaps">
+    <button class="btn" type="submit">Search</button>
+  </form>
+  <p class="muted">{{ stats.maps }} beatmap sets · {{ stats.downloads }} downloads ·
+     <a href="{{ release_url }}" rel="noopener">Download the game</a></p>
+</section>
+
+<form class="filters" method="get" action="{{ url_for('index') }}">
+  <input type="hidden" name="q" value="{{ q }}">
+  <label>Mode
+    <select name="mode">
+      <option value="" {% if not mode %}selected{% endif %}>All</option>
+      <option value="4" {% if mode == '4' %}selected{% endif %}>4K</option>
+      <option value="7" {% if mode == '7' %}selected{% endif %}>7K</option>
+    </select></label>
+  <label>Category
+    <select name="category">
+      <option value="" {% if not category %}selected{% endif %}>All</option>
+      {% for c in categories %}<option {% if category == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
+    </select></label>
+  <label>Difficulty
+    <select name="difficulty">
+      <option value="" {% if not difficulty %}selected{% endif %}>All</option>
+      {% for d in difficulty_filters %}<option {% if difficulty == d %}selected{% endif %}>{{ d }}</option>{% endfor %}
+    </select></label>
+  <label>Sort
+    <select name="sort">
+      <option value="featured" {% if sort == 'featured' %}selected{% endif %}>Featured</option>
+      <option value="newest" {% if sort == 'newest' %}selected{% endif %}>Newest</option>
+      <option value="downloads" {% if sort == 'downloads' %}selected{% endif %}>Most downloaded</option>
+      <option value="favourites" {% if sort == 'favourites' %}selected{% endif %}>Most favourited</option>
+      <option value="difficulty" {% if sort == 'difficulty' %}selected{% endif %}>Hardest</option>
+    </select></label>
+  <button class="btn small" type="submit">Apply</button>
+  {% if q or mode or category or difficulty %}<a href="{{ url_for('index') }}">Clear search &amp; filters</a>{% endif %}
+</form>
+
+<p class="muted">{{ total }} result{{ 's' if total != 1 }}</p>
+{% if beatmaps %}
+<div class="grid">
+  {% for bm in beatmaps %}{% include "_card.html" %}{% endfor %}
+</div>
+{% if pages > 1 %}
+<nav class="pager">
+  {% if page > 1 %}<a href="{{ url_for('index', q=q, mode=mode, category=category, difficulty=difficulty, sort=sort, page=page-1) }}">← Prev</a>{% endif %}
+  <span>Page {{ page }} / {{ pages }}</span>
+  {% if page < pages %}<a href="{{ url_for('index', q=q, mode=mode, category=category, difficulty=difficulty, sort=sort, page=page+1) }}">Next →</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<div class="empty">
+  <h2>No beatmaps found</h2>
+  <p>Try a different search — or be the first to map it.</p>
+  <a class="btn" href="{{ url_for('upload') }}">Upload a beatmap</a>
+</div>
+{% endif %}
+
+<section class="how">
+  <h2>How it works</h2>
+  <ol>
+    <li><strong>Download the game</strong> — free, with tutorials and original stages built in.</li>
+    <li><strong>Grab a beatmap</strong> from this library.</li>
+    <li><strong>Double-click or drag it in</strong> — Bias Beat launches and imports it automatically.</li>
+  </ol>
+</section>
+
+<section class="how">
+  <h2>Map your own song 🎤</h2>
+  <p>Use the in-game editor to chart any song, export a <code>.biasbeatset</code> package,
+     and share it here. osu! (<code>.osz</code>) and Quaver (<code>.qp</code>) packages work too.</p>
+  <a class="btn" href="{{ url_for('upload') }}">Upload your beatmap</a>
+</section>
+{% endblock %}

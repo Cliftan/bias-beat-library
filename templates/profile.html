@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% block title %}{{ profile_user.username }} · Bias Beat Library{% endblock %}
+{% block content %}
+<h1>{{ profile_user.username }}{% if profile_user.is_admin %} <span class="chip">Admin</span>{% endif %}</h1>
+<p class="muted">Mapper since {{ profile_user.created_at[:10] }} · {{ maps|length }} beatmap set{{ 's' if maps|length != 1 }}</p>
+<h2>Beatmaps</h2>
+{% if maps %}<div class="grid">{% for bm in maps %}{% include "_card.html" %}{% endfor %}</div>
+{% else %}<p class="muted">No beatmaps yet.</p>{% endif %}
+{% if favs %}<h2>Your favourites</h2>
+<div class="grid">{% for bm in favs %}{% include "_card.html" %}{% endfor %}</div>{% endif %}
+{% endblock %}

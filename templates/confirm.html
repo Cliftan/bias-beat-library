@@ -1,0 +1,21 @@
+{% extends "base.html" %}{% block title %}Confirm upload · Bias Beat Library{% endblock %}
+{% block content %}<section class="form-card wide"><h1>Confirm your beatmap</h1>
+<p class="muted">{{ file_name }} ·
+{% for d in parsed.difficulties %}<span class="chip">{{ d.name }} {{ d.key_count }}K ★{{ '%.2f'|format(d.star_rating) }} · {{ d.note_count }} notes</span> {% endfor %}
+{% if parsed.bpm %}· {{ parsed.bpm|round|int }} BPM{% endif %}
+{% if parsed.length_sec %}· {{ fmt_length(parsed.length_sec) }}{% endif %}</p>
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Title <input name="title" value="{{ parsed.title }}" required maxlength="200"></label>
+<label>Artist <input name="artist" value="{{ parsed.artist }}" maxlength="200"></label>
+<label>Genre <input name="genre" value="{{ parsed.genre }}" maxlength="60" placeholder="K-Pop"></label>
+<label>Category <select name="category">
+{% for c in categories %}<option {% if c == 'Community' %}selected{% endif %}>{{ c }}</option>{% endfor %}
+</select></label>
+<label>Tags <input name="tags" value="{{ parsed.tags }}" maxlength="300" placeholder="girl-group, stream, 4k"></label>
+<label>Description <textarea name="description" maxlength="2000" rows="4"
+ placeholder="About this chart — patterns, sections, shoutouts…"></textarea></label>
+<label class="check"><input type="checkbox" name="rights" required>
+ I have the rights to share this content, and I agree to the
+ <a href="{{ url_for('terms') }}">upload rules</a>.</label>
+<button class="btn block" type="submit">Publish beatmap</button></form></section>{% endblock %}

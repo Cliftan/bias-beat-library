@@ -1,0 +1,30 @@
+{% extends "base.html" %}{% block title %}Admin · Bias Beat Library{% endblock %}
+{% block content %}<h1>Admin</h1>
+<h2>Reports</h2>
+{% if reports %}<table class="diffs"><tr><th>Beatmap</th><th>Reporter</th><th>Reason</th><th>Status</th><th></th></tr>
+{% for r in reports %}<tr>
+<td><a href="{{ url_for('beatmap_detail', bid=r.beatmap_id) }}">{{ r.map_title }}</a></td>
+<td>{{ r.reporter or '—' }}</td><td>{{ r.reason }}</td><td>{{ r.status }}</td>
+<td>{% if r.status == 'open' %}
+<form method="post" action="{{ url_for('resolve_report', rid=r.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn" type="submit">Resolve</button></form>
+<form method="post" action="{{ url_for('toggle_hidden', bid=r.beatmap_id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn danger" type="submit">Hide map</button></form>
+{% endif %}</td></tr>{% endfor %}</table>
+{% else %}<p class="muted">No reports. 🎉</p>{% endif %}
+<h2>Recent beatmaps</h2>
+<table class="diffs"><tr><th>Title</th><th>Mapper</th><th>Downloads</th><th>Status</th><th></th></tr>
+{% for bm in maps %}<tr>
+<td><a href="{{ url_for('beatmap_detail', bid=bm.id) }}">{{ bm.artist }} – {{ bm.title }}</a></td>
+<td>{{ bm.mapper_name }}</td><td>{{ bm.downloads }}</td>
+<td>{{ 'Hidden' if bm.hidden else 'Live' }}</td>
+<td><form method="post" action="{{ url_for('toggle_hidden', bid=bm.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn" type="submit">{{ 'Unhide' if bm.hidden else 'Hide' }}</button></form>
+<form method="post" action="{{ url_for('delete_beatmap', bid=bm.id) }}" class="inline"
+ onsubmit="return confirm('Delete this beatmap permanently?')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn danger" type="submit">Delete</button></form></td></tr>{% endfor %}</table>
+{% endblock %}

@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block title %}My maps · Bias Beat Library{% endblock %}
+{% block content %}<h1>My maps</h1>
+<p><a class="btn" href="{{ url_for('upload') }}">⬆ Upload a beatmap</a>
+<a class="btn ghost" href="{{ url_for('profile', username=current_user.username) }}">View public profile</a></p>
+{% if maps %}<table class="diffs"><tr><th>Title</th><th>Category</th><th>Downloads</th><th>Status</th><th></th></tr>
+{% for bm in maps %}<tr>
+<td><a href="{{ url_for('beatmap_detail', bid=bm.id) }}">{{ bm.artist }} – {{ bm.title }}</a></td>
+<td>{{ bm.category }}</td><td>{{ bm.downloads }}</td>
+<td>{{ 'Hidden' if bm.hidden else 'Live' }}</td>
+<td><form method="post" action="{{ url_for('delete_beatmap', bid=bm.id) }}"
+ onsubmit="return confirm('Delete this beatmap permanently?')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn danger" type="submit">Delete</button></form></td></tr>{% endfor %}</table>
+{% else %}<p class="muted">You haven't uploaded anything yet.</p>{% endif %}
+{% endblock %}

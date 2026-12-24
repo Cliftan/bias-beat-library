@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% block title %}Sign up · Bias Beat Library{% endblock %}
+{% block content %}<section class="form-card"><h1>Create account</h1>
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Username <input name="username" required pattern="[A-Za-z0-9_]{3,24}" autocomplete="username">
+<small>Letters, numbers and underscores, 3–24 characters. This is your mapper name.</small></label>
+<label>Password <input name="password" type="password" required minlength="8" autocomplete="new-password">
+<small>At least 8 characters.</small></label>
+<button class="btn block" type="submit">Sign up</button></form>
+<p class="muted">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p></section>{% endblock %}
