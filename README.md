@@ -125,6 +125,11 @@ come back if `SEED_STARTER_CATALOG=1` is set in the environment.
 - No email verification or password reset yet.
 - Rate limiting is in-memory (single instance).
 - Render free tier cold starts.
+- Memory (512 MB free tier): listing queries never select `file_blob`,
+  bulk uploads spool to disk and process one package at a time, and
+  gunicorn runs 1 worker × 2 threads with periodic recycling. Keep it
+  that way — `SELECT b.*` on the catalog cost ~84 MB per request once
+  real ~7 MB packages were uploaded and OOM-killed the worker.
 
 ## License
 

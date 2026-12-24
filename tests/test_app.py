@@ -709,3 +709,84 @@ def test_pages_and_health(client):
     assert client.get("/nope").status_code == 404
     register(client, username="profiler")
     assert b"profiler" in client.get("/users/profiler").data
+
+
+# ---------- memory hardening (512 MB free tier) ----------
+
+def test_listing_pages_never_select_file_blob(client, app):
+    """Catalog/detail/profile/account/admin must not drag package
+    blobs into memory (SELECT b.* cost ~84 MB per catalog request
+    with 14 real maps and OOM-killed the free-tier worker)."""
+    register(client, username="Cliftan")  # admin, for /admin
+    db = app.extensions["db"]
+    seen = []
+    real_query, real_query_one = db.query, db.query_one
+    db.query = lambda sql, params=(): seen.append(sql) or real_query(sql, params)
+    db.query_one = (lambda sql, params=():
+                    seen.append(sql) or real_query_one(sql, params))
+    try:
+        assert client.get("/").status_code == 200
+        assert client.get("/beatmaps/1").status_code == 200
+        assert client.get("/users/Cliftan").status_code == 200
+        assert client.get("/account").status_code == 200
+        assert client.get("/admin").status_code == 200
+    finally:
+        db.query, db.query_one = real_query, real_query_one
+    beatmap_selects = [s for s in seen
+                       if "FROM beatmaps" in s and s.strip().upper().startswith("SELECT")]
+    assert beatmap_selects
+    assert not any("file_blob" in s or "b.*" in s or "SELECT *" in s
+                   for s in beatmap_selects), beatmap_selects
+
+
+def test_bulk_upload_large_bundle_peak_memory(client, app):
+    """8 packages x ~2 MB audio in one bundle zip: peak traced memory
+    during processing stays near one package, not the whole bundle.
+    (Test-client multipart encoding holds the bundle bytes itself, so
+    the bound is bundle + a few packages, far under holding every
+    extracted package + blob copies at once.)"""
+    import tracemalloc
+    register(client, username="bigbundle")
+    packages = []
+    for i in range(8):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("debut.biasbeat",
+                        make_biasbeat(f"Big {i}", "Artist Big"))
+            zf.writestr("song.mp3", os.urandom(2 * 1024 * 1024))
+            zf.writestr("manifest.json", json.dumps(
+                {"format": "biasbeat-set", "title": f"Big {i}",
+                 "artist": "Artist Big", "charts": ["debut.biasbeat"],
+                 "audio": "song.mp3"}))
+        packages.append((f"big{i}.biasbeatset", buf.getvalue()))
+    bundle = make_bundle(packages)
+    assert len(bundle) > 16 * 1024 * 1024
+    tracemalloc.start()
+    try:
+        resp = bulk_upload(client, [(bundle, "big.zip")], json_response=True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert resp.json["summary"] == {"published": 8, "skipped": 0, "error": 0}
+    assert peak < 64 * 1024 * 1024, f"peak {peak / 1048576:.1f} MB"
+
+
+def test_preview_range_request(client):
+    register(client, username="rangecheck")
+    bid = upload_and_publish(client, make_biasbeatset_with_audio(),
+                             "range.biasbeatset")
+    full = client.get(f"/beatmaps/{bid}/preview")
+    assert full.status_code == 200
+    assert full.headers["Accept-Ranges"] == "bytes"
+    part = client.get(f"/beatmaps/{bid}/preview",
+                      headers={"Range": "bytes=10-19"})
+    assert part.status_code == 206
+    assert part.data == full.data[10:20]
+    assert part.headers["Content-Range"] == f"bytes 10-19/{len(full.data)}"
+    suffix = client.get(f"/beatmaps/{bid}/preview",
+                        headers={"Range": "bytes=-5"})
+    assert suffix.status_code == 206
+    assert suffix.data == full.data[-5:]
+    bad = client.get(f"/beatmaps/{bid}/preview",
+                     headers={"Range": "bytes=999999999-"})
+    assert bad.status_code == 416

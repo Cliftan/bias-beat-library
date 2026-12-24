@@ -4,6 +4,7 @@ Catalog, accounts, uploads, favourites, reports and admin moderation.
 Postgres when DATABASE_URL is set (Neon), SQLite otherwise.
 Uploaded packages are stored as DB blobs (Render's disk is ephemeral).
 """
+import gc
 import hashlib
 import json
 import os
@@ -15,8 +16,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from functools import wraps
 
-from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
-                   request, send_file, session, url_for)
+from flask import (Flask, Response, abort, flash, g, jsonify, redirect,
+                   render_template, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 import io
 
@@ -38,6 +39,23 @@ MAX_BUNDLE_ENTRIES = 100
 # Uploads allowed per user per hour, counted per file (a 14-map batch
 # plus a duplicate-safe re-run fits comfortably).
 UPLOAD_LIMIT_PER_HOUR = 60
+
+# Every beatmaps column except file_blob. Listing/detail queries must
+# use this: SELECT b.* dragged each ~7 MB package blob into memory on
+# every catalog page (12 rows = ~84 MB per request), which OOM-killed
+# the 512 MB free-tier worker when it coincided with a bulk upload.
+BEATMAP_COLUMNS = (
+    "id", "owner_id", "mapper_name", "title", "artist", "genre",
+    "category", "tags", "description", "bpm", "length_sec", "file_name",
+    "file_size", "file_hash", "content_type", "has_audio", "audio_name",
+    "audio_mime", "audio_size", "audio_checked", "external_url",
+    "seed_key", "hidden", "downloads", "created_at", "updated_at",
+)
+
+
+def beatmap_columns(alias="b"):
+    prefix = f"{alias}." if alias else ""
+    return ", ".join(prefix + c for c in BEATMAP_COLUMNS)
 
 
 def now_iso():
@@ -75,34 +93,44 @@ def backfill_audio_metadata(db):
     (audio_checked = 0) by inspecting the package blob. Charts-only
     packages correctly end up has_audio = 0. Idempotent; each row is
     inspected once."""
-    rows = db.query(
-        "SELECT id, file_blob FROM beatmaps WHERE audio_checked = 0")
-    for row in rows:
-        audio = find_package_audio(bytes(row["file_blob"])) if row["file_blob"] else None
+    # One blob at a time: selecting every unchecked package at once
+    # would hold the whole catalog in memory on boot.
+    ids = [r["id"] for r in db.query(
+        "SELECT id FROM beatmaps WHERE audio_checked = 0")]
+    for bid in ids:
+        row = db.query_one(
+            "SELECT file_blob FROM beatmaps WHERE id = ?", (bid,))
+        blob = row["file_blob"] if row else None
+        audio = find_package_audio(blob) if blob else None
+        del blob, row
         if audio:
             db.execute(
                 "UPDATE beatmaps SET has_audio = 1, audio_name = ?, audio_mime = ?,"
                 " audio_size = ?, audio_checked = 1 WHERE id = ?",
-                (audio["name"], audio["mime"], audio["size"], row["id"]))
+                (audio["name"], audio["mime"], audio["size"], bid))
         else:
             db.execute(
                 "UPDATE beatmaps SET has_audio = 0, audio_name = NULL,"
                 " audio_mime = NULL, audio_size = 0, audio_checked = 1 WHERE id = ?",
-                (row["id"],))
-    return len(rows)
+                (bid,))
+    return len(ids)
 
 
 def backfill_file_hashes(db):
     """SHA-256 for rows stored before bulk-upload duplicate detection.
     Idempotent; each legacy row is hashed once."""
-    rows = db.query(
-        "SELECT id, file_blob FROM beatmaps"
-        " WHERE file_hash IS NULL AND file_blob IS NOT NULL")
-    for row in rows:
-        digest = hashlib.sha256(bytes(row["file_blob"])).hexdigest()
-        db.execute("UPDATE beatmaps SET file_hash = ? WHERE id = ?",
-                   (digest, row["id"]))
-    return len(rows)
+    ids = [r["id"] for r in db.query(
+        "SELECT id FROM beatmaps"
+        " WHERE file_hash IS NULL AND file_blob IS NOT NULL")]
+    for bid in ids:
+        row = db.query_one(
+            "SELECT file_blob FROM beatmaps WHERE id = ?", (bid,))
+        if row and row["file_blob"]:
+            digest = hashlib.sha256(row["file_blob"]).hexdigest()
+            db.execute("UPDATE beatmaps SET file_hash = ? WHERE id = ?",
+                       (digest, bid))
+        del row
+    return len(ids)
 
 
 def merge_tags(*tag_strings):
@@ -124,6 +152,10 @@ def create_app(config=None):
         # Bulk posts can carry a whole batch; per-file and per-batch
         # caps are enforced in the upload views.
         MAX_CONTENT_LENGTH=MAX_BULK_BYTES + 1024 * 1024,
+        # Multipart file parts spool to temp files on disk past this
+        # size instead of RAM (a 59 MB bundle must not sit in memory).
+        MAX_FORM_MEMORY_SIZE=512 * 1024,
+        MAX_FORM_PARTS=100,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER_EXTERNAL_URL", "").startswith("https")),
@@ -211,7 +243,8 @@ def create_app(config=None):
 
     def beatmap_row(bid):
         return db.query_one(
-            "SELECT b.*, (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
+            f"SELECT {beatmap_columns()},"
+            " (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
             " AS fav_count FROM beatmaps b WHERE b.id = ?", (bid,))
 
     def visible_or_404(bm):
@@ -237,7 +270,8 @@ def create_app(config=None):
         return rows
 
     def publish_beatmap(owner_id, mapper_name, parsed, file_name, data,
-                        title, artist, genre, category, tags, description=""):
+                        title, artist, genre, category, tags, description="",
+                        digest=None):
         """Insert a listing + difficulties from a parsed upload."""
         audio = parsed.get("audio")
         if audio is None and "audio" not in parsed:
@@ -253,7 +287,8 @@ def create_app(config=None):
             " NULL, NULL, 0, 0, ?, ?)",
             (owner_id, mapper_name, title, artist, genre, category, tags,
              description, parsed["bpm"], parsed["length_sec"], file_name,
-             db.blob(data), len(data), hashlib.sha256(data).hexdigest(),
+             db.blob(data), len(data),
+             digest or hashlib.sha256(data).hexdigest(),
              CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
              1 if audio else 0,
              audio["name"] if audio else None,
@@ -266,13 +301,13 @@ def create_app(config=None):
                        (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
         return bid
 
-    def find_duplicate(owner_id, parsed, mapper_name, data):
+    def find_duplicate(owner_id, parsed, mapper_name, data, digest=None):
         """Existing listing by this uploader for the same map, or None.
 
         Exact file hash wins; title+artist+mapper catches re-exports
         of the same chart. Makes re-running a bulk batch safe.
         """
-        digest = hashlib.sha256(data).hexdigest()
+        digest = digest or hashlib.sha256(data).hexdigest()
         row = db.query_one(
             "SELECT id, title FROM beatmaps WHERE owner_id = ? AND file_hash = ?",
             (owner_id, digest))
@@ -331,7 +366,8 @@ def create_app(config=None):
         pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
         page = min(page, pages)
         rows = db.query(
-            "SELECT b.*, (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
+            f"SELECT {beatmap_columns()},"
+            " (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
             f" AS fav_count FROM beatmaps b WHERE {where_sql} ORDER BY {order}"
             " LIMIT ? OFFSET ?",
             params + [PAGE_SIZE, (page - 1) * PAGE_SIZE])
@@ -355,15 +391,62 @@ def create_app(config=None):
                 (g.user["id"], bid)))
         return render_template("detail.html", bm=bm, is_fav=is_fav)
 
+    def blob_response(data, mimetype, download_name, as_attachment):
+        """Serve package/audio bytes without copying them.
+
+        Chunks are memoryview slices of the one bytes object fetched
+        from the DB; send_file(BytesIO(bytes(blob))) held three
+        copies. Single-range requests (preview seeking) supported.
+        """
+        total = len(data)
+        start, end, status = 0, total - 1, 200
+        range_header = request.headers.get("Range", "")
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match and total:
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                end = int(last) if last else total - 1
+            elif last:  # suffix range: last N bytes
+                start = max(0, total - int(last))
+            if start > end or start >= total:
+                resp = Response(status=416)
+                resp.headers["Content-Range"] = f"bytes */{total}"
+                return resp
+            end = min(end, total - 1)
+            status = 206
+        view = memoryview(data)
+
+        def chunks():
+            pos = start
+            while pos <= end:
+                nxt = min(pos + 256 * 1024, end + 1)
+                yield view[pos:nxt]
+                pos = nxt
+
+        resp = Response(chunks(), status=status, mimetype=mimetype)
+        resp.headers["Content-Length"] = str(end - start + 1) if total else "0"
+        resp.headers["Accept-Ranges"] = "bytes"
+        if status == 206:
+            resp.headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        disposition = "attachment" if as_attachment else "inline"
+        safe_name = os.path.basename(download_name or "beatmap.biasbeatset")
+        resp.headers["Content-Disposition"] = (
+            f'{disposition}; filename="{safe_name}"')
+        return resp
+
     @app.route("/beatmaps/<int:bid>/download")
     def beatmap_download(bid):
-        bm = visible_or_404(db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,)))
+        bm = visible_or_404(db.query_one(
+            "SELECT id, owner_id, hidden, file_name, content_type, file_blob"
+            " FROM beatmaps WHERE id = ?", (bid,)))
         if not bm["file_blob"]:
             abort(404)
         db.execute("UPDATE beatmaps SET downloads = downloads + 1 WHERE id = ?", (bid,))
-        return send_file(io.BytesIO(bytes(bm["file_blob"])),
-                         mimetype=bm["content_type"] or "application/octet-stream",
-                         as_attachment=True, download_name=bm["file_name"] or "beatmap.biasbeatset")
+        data, name = bm["file_blob"], bm["file_name"]
+        mime = bm["content_type"] or "application/octet-stream"
+        del bm
+        return blob_response(data, mime, name or "beatmap.biasbeatset", True)
 
     @app.route("/beatmaps/<int:bid>/preview")
     def beatmap_preview(bid):
@@ -374,20 +457,20 @@ def create_app(config=None):
         player UI starts ~25% in and stops after 30 seconds, like an
         osu! preview. Only the stored audio entry is reachable.
         """
-        bm = visible_or_404(db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,)))
+        bm = visible_or_404(db.query_one(
+            "SELECT id, owner_id, hidden, has_audio, audio_name, audio_mime,"
+            " file_blob FROM beatmaps WHERE id = ?", (bid,)))
         if not bm["has_audio"] or not bm["audio_name"] or not bm["file_blob"]:
             abort(404)
-        audio = extract_package_audio(bytes(bm["file_blob"]), bm["audio_name"])
+        audio = extract_package_audio(bm["file_blob"], bm["audio_name"])
+        name, mime = bm["audio_name"], bm["audio_mime"]
+        del bm  # release the package blob; only the audio is served
         if audio is None:
             abort(404)
-        resp = send_file(io.BytesIO(audio),
-                         mimetype=bm["audio_mime"] or "application/octet-stream",
-                         as_attachment=False,
-                         download_name=os.path.basename(bm["audio_name"]),
-                         conditional=True, max_age=3600)
+        resp = blob_response(audio, mime or "application/octet-stream",
+                             os.path.basename(name), False)
         # Private: a hidden map's preview must not sit in shared caches.
         resp.headers["Cache-Control"] = "private, max-age=3600"
-        resp.headers["Accept-Ranges"] = "bytes"
         return resp
 
     # ---------- auth ----------
@@ -515,7 +598,7 @@ def create_app(config=None):
                 category = "Community"
             bid = publish_beatmap(
                 g.user["id"], g.user["username"], parsed, pending["file_name"],
-                bytes(pending["file_blob"]), title, artist, genre, category,
+                pending["file_blob"], title, artist, genre, category,
                 tags, description)
             db.execute("DELETE FROM pending_uploads WHERE id = ?", (pending["id"],))
             flash("Beatmap published!", "ok")
@@ -624,9 +707,15 @@ def create_app(config=None):
                 result = {"file_name": name, "status": "error", "message": "",
                           "title": "", "artist": "", "beatmap_id": None,
                           "url": None}
+                data = parsed = None
                 try:
+                    # One package in memory at a time; the bundle zip
+                    # itself stays spooled on disk (see
+                    # MAX_FORM_MEMORY_SIZE) and entries are read
+                    # individually, never all extracted at once.
                     data = (item["zip"].read(item["entry"]) if item["zip"]
                             else item["file"].read())
+                    digest = hashlib.sha256(data).hexdigest()
                     parsed = parse_upload(name, data)
                     # Preserve the package's own mapper credit (e.g.
                     # human maps shared by someone else); fall back
@@ -634,7 +723,7 @@ def create_app(config=None):
                     mapper = parsed["mapper"] or g.user["username"]
                     result["title"] = parsed["title"]
                     result["artist"] = parsed["artist"]
-                    duplicate = find_duplicate(g.user["id"], parsed, mapper, data)
+                    duplicate = find_duplicate(g.user["id"], parsed, mapper, data, digest)
                     if duplicate:
                         result.update(
                             status="skipped", beatmap_id=duplicate["id"],
@@ -646,7 +735,8 @@ def create_app(config=None):
                             parsed["title"][:200] or "Untitled",
                             parsed["artist"][:200],
                             parsed["genre"][:60] or "K-Pop",
-                            category, merge_tags(parsed["tags"], shared_tags))
+                            category, merge_tags(parsed["tags"], shared_tags),
+                            digest=digest)
                         result.update(
                             status="published", beatmap_id=bid,
                             url=url_for("beatmap_detail", bid=bid),
@@ -656,7 +746,12 @@ def create_app(config=None):
                 except Exception:  # one bad file must not fail the batch
                     app.logger.exception("Bulk upload failed for %s", name)
                     result["message"] = "Could not process that file."
+                finally:
+                    # Release this package before reading the next so
+                    # peak memory is one package, not the bundle.
+                    del data, parsed
                 results.append(result)
+            gc.collect()
         finally:
             for zf in open_zips:
                 zf.close()
@@ -762,14 +857,16 @@ def create_app(config=None):
         if not user:
             abort(404)
         maps = db.query(
-            "SELECT b.*, (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
+            f"SELECT {beatmap_columns()},"
+            " (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
             " AS fav_count FROM beatmaps b WHERE b.owner_id = ? AND b.hidden = 0"
             " ORDER BY b.created_at DESC", (user["id"],))
         attach_difficulties(maps)
         favs = []
         if g.user and g.user["id"] == user["id"]:
             favs = db.query(
-                "SELECT b.*, (SELECT COUNT(*) FROM favourites f2 WHERE f2.beatmap_id = b.id)"
+                f"SELECT {beatmap_columns()},"
+                " (SELECT COUNT(*) FROM favourites f2 WHERE f2.beatmap_id = b.id)"
                 " AS fav_count FROM favourites f JOIN beatmaps b ON b.id = f.beatmap_id"
                 " WHERE f.user_id = ? AND b.hidden = 0 ORDER BY f.created_at DESC",
                 (user["id"],))
@@ -779,7 +876,9 @@ def create_app(config=None):
     @app.route("/account")
     @login_required
     def account():
-        maps = db.query("SELECT * FROM beatmaps WHERE owner_id = ? ORDER BY created_at DESC",
+        maps = db.query(
+            f"SELECT {beatmap_columns('')} FROM beatmaps"
+            " WHERE owner_id = ? ORDER BY created_at DESC",
                         (g.user["id"],))
         attach_difficulties(maps)
         return render_template("account.html", maps=maps)
@@ -788,7 +887,7 @@ def create_app(config=None):
     @login_required
     def delete_beatmap(bid):
         check_csrf()
-        bm = db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,))
+        bm = db.query_one("SELECT id, owner_id, hidden FROM beatmaps WHERE id = ?", (bid,))
         if not bm:
             abort(404)
         if not (g.user["is_admin"] or g.user["id"] == bm["owner_id"]):
@@ -806,14 +905,16 @@ def create_app(config=None):
             " JOIN beatmaps b ON b.id = r.beatmap_id"
             " LEFT JOIN users u ON u.id = r.reporter_id"
             " ORDER BY CASE WHEN r.status = 'open' THEN 0 ELSE 1 END, r.created_at DESC")
-        maps = db.query("SELECT * FROM beatmaps ORDER BY created_at DESC LIMIT 100")
+        maps = db.query(
+            f"SELECT {beatmap_columns('')} FROM beatmaps"
+            " ORDER BY created_at DESC LIMIT 100")
         return render_template("admin.html", reports=reports, maps=maps)
 
     @app.route("/admin/beatmaps/<int:bid>/toggle-hidden", methods=["POST"])
     @admin_required
     def toggle_hidden(bid):
         check_csrf()
-        bm = db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,))
+        bm = db.query_one("SELECT id, owner_id, hidden FROM beatmaps WHERE id = ?", (bid,))
         if not bm:
             abort(404)
         db.execute("UPDATE beatmaps SET hidden = ?, updated_at = ? WHERE id = ?",

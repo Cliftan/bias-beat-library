@@ -4,7 +4,11 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 120
+    # 1 worker x 2 threads: free tier is 512 MB and package blobs are
+    # ~7 MB each; 4 threads let concurrent catalog/preview/download
+    # requests stack blobs and OOM the worker. max-requests recycles
+    # the worker periodically so fragmented heap is returned.
+    startCommand: gunicorn app:app --workers 1 --threads 2 --timeout 120 --max-requests 300 --max-requests-jitter 50
     healthCheckPath: /healthz
     envVars:
       - key: PYTHON_VERSION
