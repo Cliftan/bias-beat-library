@@ -22,8 +22,9 @@ game, create an account, and upload your own charts.
 - **Moderation** — report button on every map; admin queue to hide/unhide/delete maps
   and resolve reports. Hidden maps 404 for the public.
 - **Seed catalog** — on first boot the library seeds itself (idempotently) with the
-  6 official K-pop starter sets (packaged from `seed_data/charts/`), the 3 tutorials
-  and 5 original in-game stages. Download counts start at 0.
+  6 official K-pop starter sets (packaged from `seed_data/charts/`). Download counts
+  start at 0. (The game's built-in tutorials/original stages are not listed here;
+  legacy in-game seed rows from earlier versions are deleted automatically on boot.)
 
 ## Architecture
 

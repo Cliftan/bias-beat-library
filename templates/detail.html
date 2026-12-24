@@ -4,7 +4,6 @@
 <section class="detail-head cover" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
   <span class="cover-title big">{{ bm.title }}</span>
   <span class="cover-artist">{{ bm.artist }}</span>
-  {% if bm.external_url and not bm.file_name %}<span class="badge">In game</span>{% endif %}
   {% if bm.hidden %}<span class="badge danger">Hidden by moderation</span>{% endif %}
 </section>
 
@@ -40,9 +39,6 @@
       <a class="btn block" href="{{ url_for('beatmap_download', bid=bm.id) }}">⬇ Download beatmap</a>
       <p class="muted small">{{ bm.file_name }} · {{ (bm.file_size / 1024)|round|int }} KB<br>
       Double-click the file or drag it into Bias Beat to import.</p>
-    {% else %}
-      <a class="btn block" href="{{ url_for('beatmap_download', bid=bm.id) }}" rel="noopener">⬇ Get Bias Beat</a>
-      <p class="muted small">This stage is included with the game.</p>
     {% endif %}
     {% if current_user %}
       <form method="post" action="{{ url_for('favourite', bid=bm.id) }}">

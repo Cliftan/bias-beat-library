@@ -1,9 +1,11 @@
-"""Idempotent seed catalog: 6 K-pop starter sets (real charts from
-seed_data/charts, packaged as .biasbeatset) + 3 tutorials + 5 originals
-as in-game listings linking to the game release.
+"""Idempotent seed catalog: the 6 K-pop starter sets (real charts from
+seed_data/charts, packaged as .biasbeatset).
+
+The library previously also seeded the game's built-in tutorials and
+original stages as "in game" listings. Those were removed at the owner's
+request; cleanup_ingame_listings() deletes any such legacy rows on boot.
 """
 import glob
-import json
 import os
 from datetime import datetime, timezone
 
@@ -12,22 +14,33 @@ from parsing import build_biasbeatset, parse_biasbeat
 RELEASE_URL = "https://github.com/Cliftan/bias-beat/releases/tag/v1.1.0"
 CHARTS_DIR = os.path.join(os.path.dirname(__file__), "seed_data", "charts")
 
-# (seed_key, title, artist, bpm, keys, difficulty, bars) — from the game source.
-TUTORIALS = [
-    ("tutorial-1", "Tutorial 1: First Steps", "Bias Beat Academy", 90, 4, "Tutorial", 18,
-     "Lesson 1: single tap notes lane by lane. Learn the D F J K keys, timing and judgements."),
-    ("tutorial-2", "Tutorial 2: Holds & Chords", "Bias Beat Academy", 100, 4, "Tutorial", 20,
-     "Lesson 2: hold notes and two-note chords, with alternating and staircase patterns."),
-    ("tutorial-3", "Tutorial 3: Streams & 7K", "Bias Beat Academy", 112, 7, "Tutorial", 24,
-     "Lesson 3: the seven-lane layout and eighth-note streams. Graduation day."),
-]
-ORIGINALS = [
-    ("neon-comeback", "Neon Comeback", "LUMINA", 116, 4, "Debut", 28, "Bright girl-group synth-pop."),
-    ("encore-stage", "Encore Stage", "NOCTURNE", 142, 7, "Encore", 32, "Hard boy-group hip-hop / EDM drop."),
-    ("bubble-heart", "Bubble Heart", "PUDDING CLUB", 108, 4, "Trainee", 26, "Cute bubblegum pop."),
-    ("mirrorball-seoul", "Mirrorball Seoul", "DISCO DAYDREAM", 122, 7, "Comeback", 30, "Retro funk / disco-pop."),
-    ("lightstick-ocean", "Lightstick Ocean", "AERIS", 96, 4, "Debut", 26, "Soft R&B / ballad-pop."),
-]
+# Seed keys of the removed in-game listings (3 tutorials + 5 originals).
+# Only rows carrying one of these exact seed keys are deleted, so user
+# uploads (seed_key NULL) and the starter sets (seed_key 'starter-*')
+# are never touched.
+REMOVED_INGAME_SEED_KEYS = (
+    "tutorial-1", "tutorial-2", "tutorial-3",
+    "neon-comeback", "encore-stage", "bubble-heart",
+    "mirrorball-seoul", "lightstick-ocean",
+)
+
+
+def cleanup_ingame_listings(db):
+    """Delete legacy seeded in-game listings. Idempotent; safe every boot."""
+    marks = ", ".join("?" for _ in REMOVED_INGAME_SEED_KEYS)
+    rows = db.query(
+        f"SELECT id FROM beatmaps WHERE seed_key IN ({marks})",
+        REMOVED_INGAME_SEED_KEYS)
+    if not rows:
+        return 0
+    ids = [r["id"] for r in rows]
+    id_marks = ", ".join("?" for _ in ids)
+    # Delete children explicitly rather than relying on FK cascade
+    # (SQLite only cascades when foreign_keys pragma is on).
+    for table in ("difficulties", "favourites", "reports"):
+        db.execute(f"DELETE FROM {table} WHERE beatmap_id IN ({id_marks})", ids)
+    db.execute(f"DELETE FROM beatmaps WHERE id IN ({id_marks})", ids)
+    return len(ids)
 
 
 def _now():
@@ -60,7 +73,9 @@ def _add_difficulties(db, beatmap_id, difficulties):
 
 
 def seed_catalog(db):
-    """Insert any missing seed listings. Safe to run on every boot."""
+    """Remove legacy in-game listings, then insert any missing seed
+    listings. Safe to run on every boot."""
+    cleanup_ingame_listings(db)
     existing = {r["seed_key"] for r in db.query(
         "SELECT seed_key FROM beatmaps WHERE seed_key IS NOT NULL")}
 
@@ -92,23 +107,3 @@ def seed_catalog(db):
             file_name=file_name, file_blob=package, content_type="application/zip",
             seed_key=seed_key)
         _add_difficulties(db, bid, [c[2]["difficulty"] for c in charts])
-
-    # --- tutorials + originals: in-game listings ---
-    for seed_key, title, artist, bpm, keys, diff, bars, desc in TUTORIALS:
-        if seed_key in existing:
-            continue
-        bid = _insert(db, title=title, artist=artist, genre="Tutorial", category="Tutorials",
-                      tags="tutorial, in-game", description=desc + " Included with the game — "
-                      "download Bias Beat to play it.",
-                      bpm=bpm, length_sec=round(bars * 4 * 60 / bpm),
-                      external_url=RELEASE_URL, seed_key=seed_key)
-        _add_difficulties(db, bid, [{"name": diff, "keys": keys, "star_rating": 0, "note_count": 0}])
-    for seed_key, title, artist, bpm, keys, diff, bars, desc in ORIGINALS:
-        if seed_key in existing:
-            continue
-        bid = _insert(db, title=title, artist=artist, genre="K-Pop", category="Originals",
-                      tags="original, in-game", description=desc + " An original Bias Beat "
-                      "stage, included with the game — download Bias Beat to play it.",
-                      bpm=bpm, length_sec=round(bars * 4 * 60 / bpm),
-                      external_url=RELEASE_URL, seed_key=seed_key)
-        _add_difficulties(db, bid, [{"name": diff, "keys": keys, "star_rating": 0, "note_count": 0}])

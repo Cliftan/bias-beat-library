@@ -21,10 +21,10 @@ import io
 
 from db import DB
 from parsing import CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError, parse_upload
-from seed import RELEASE_URL, seed_catalog
+from seed import RELEASE_URL, cleanup_ingame_listings, seed_catalog
 
-CATEGORIES = ["K-Pop", "Tutorials", "Originals", "Community", "Other"]
-DIFFICULTY_FILTERS = ["Trainee", "Tutorial", "Debut", "Comeback", "Encore"]
+CATEGORIES = ["K-Pop", "Community", "Other"]
+DIFFICULTY_FILTERS = ["Trainee", "Debut", "Comeback", "Encore"]
 PAGE_SIZE = 12
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,24}$")
 
@@ -78,6 +78,7 @@ def create_app(config=None):
     app.extensions["db"] = db
     limiter = RateLimiter()
     db.init_schema()
+    cleanup_ingame_listings(db)
     if app.config.get("SEED", True):
         seed_catalog(db)
 
@@ -200,8 +201,8 @@ def create_app(config=None):
                          " AND LOWER(d.name) LIKE ?)")
             params.append(f"%{difficulty.lower()}%")
         order = {
-            "featured": "CASE b.category WHEN 'K-Pop' THEN 0 WHEN 'Tutorials' THEN 1"
-                        " WHEN 'Originals' THEN 2 ELSE 3 END, b.downloads DESC, b.id ASC",
+            "featured": "CASE b.category WHEN 'K-Pop' THEN 0 ELSE 1 END,"
+                        " b.downloads DESC, b.id ASC",
             "newest": "b.created_at DESC, b.id DESC",
             "downloads": "b.downloads DESC, b.id DESC",
             "favourites": "fav_count DESC, b.id DESC",
@@ -241,11 +242,9 @@ def create_app(config=None):
     @app.route("/beatmaps/<int:bid>/download")
     def beatmap_download(bid):
         bm = visible_or_404(db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,)))
-        db.execute("UPDATE beatmaps SET downloads = downloads + 1 WHERE id = ?", (bid,))
-        if bm["external_url"] and not bm["file_blob"]:
-            return redirect(bm["external_url"])
         if not bm["file_blob"]:
             abort(404)
+        db.execute("UPDATE beatmaps SET downloads = downloads + 1 WHERE id = ?", (bid,))
         return send_file(io.BytesIO(bytes(bm["file_blob"])),
                          mimetype=bm["content_type"] or "application/octet-stream",
                          as_attachment=True, download_name=bm["file_name"] or "beatmap.biasbeatset")

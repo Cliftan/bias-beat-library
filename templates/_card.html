@@ -3,7 +3,6 @@
      style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
     <span class="cover-title">{{ bm.title }}</span>
     <span class="cover-artist">{{ bm.artist }}</span>
-    {% if bm.external_url and not bm.file_name %}<span class="badge">In game</span>{% endif %}
     {% if bm.hidden %}<span class="badge danger">Hidden</span>{% endif %}
   </a>
   <div class="card-body">

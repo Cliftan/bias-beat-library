@@ -91,18 +91,55 @@ def test_seed_catalog(client):
                   "ANTIFRAGILE", "God&#39;s Menu"):
         assert title in html or title.replace("&#39;", "'") in html
     assert "Attach your audio" not in html
-    assert "14 result" in html  # 6 starter + 3 tutorials + 5 originals
+    assert "6 results" in html  # only the 6 starter sets are seeded
+    for title in ("First Steps", "Neon Comeback", "Encore Stage", "In game"):
+        assert title not in html
 
 
 def test_search_and_filters(client):
     html = client.get("/?q=dynamite").data.decode()
     assert "Dynamite" in html and "Hype Boy" not in html
-    html = client.get("/?category=Tutorials").data.decode()
-    assert "First Steps" in html and "Dynamite" not in html
+    html = client.get("/?category=K-Pop").data.decode()
+    assert "Dynamite" in html and "First Steps" not in html
     html = client.get("/?mode=7").data.decode()
     assert "God" in html and "Hype Boy" not in html
     html = client.get("/?q=zzzznope").data.decode()
     assert "No beatmaps found" in html
+
+
+def test_legacy_ingame_listings_cleaned_on_boot(client, app, tmp_path):
+    """Rows seeded by the old in-game catalog are deleted on boot;
+    starter sets and user uploads (seed_key NULL) survive."""
+    db = app.extensions["db"]
+    insert = ("INSERT INTO beatmaps (mapper_name, title, artist, category, tags,"
+              " description, external_url, seed_key, created_at, updated_at)"
+              " VALUES ('Cliftan', ?, ?, ?, 'in-game', '',"
+              " 'https://example.com/release', ?, '2026-12-24', '2026-12-24')")
+    legacy_ids = [
+        db.insert(insert, ("Tutorial 1: First Steps", "Bias Beat Academy",
+                           "Tutorials", "tutorial-1")),
+        db.insert(insert, ("Neon Comeback", "LUMINA", "Originals", "neon-comeback")),
+    ]
+    for bid in legacy_ids:
+        db.execute("INSERT INTO difficulties (beatmap_id, name, keys) VALUES (?, 'Tutorial', 4)",
+                   (bid,))
+    user_id = db.insert(
+        "INSERT INTO beatmaps (mapper_name, title, artist, category, created_at, updated_at)"
+        " VALUES ('mapper1', 'User Map', 'Someone', 'Community', '2026-12-24', '2026-12-24')")
+
+    # Simulate a fresh boot against the same database.
+    app2 = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                       "SQLITE_PATH": str(tmp_path / "test.db"),
+                       "ADMIN_USERNAME": "Cliftan"})
+    client2 = app2.test_client()
+    for bid in legacy_ids:
+        assert client2.get(f"/beatmaps/{bid}").status_code == 404
+    db2 = app2.extensions["db"]
+    assert db2.query_one("SELECT COUNT(*) AS n FROM beatmaps WHERE seed_key LIKE 'starter-%'")["n"] == 6
+    assert db2.query_one("SELECT title FROM beatmaps WHERE id = ?", (user_id,))["title"] == "User Map"
+    assert db2.query_one("SELECT COUNT(*) AS n FROM difficulties d"
+                         " LEFT JOIN beatmaps b ON b.id = d.beatmap_id WHERE b.id IS NULL")["n"] == 0
+    assert "7 results" in client2.get("/").data.decode()  # 6 starters + user map
 
 
 def test_seed_download_increments(client, app):
