@@ -30,6 +30,12 @@ game, create an account, and upload your own charts.
   you confirm/edit details and attest you have the rights to share before publishing.
   Uploads are validated: zip magic bytes, entry/uncompressed-size caps, path-traversal
   and executable rejection.
+- **Bulk upload** — select/drop up to 20 beatmaps at once (250 MB total), or drop a
+  `.zip` bundle containing beatmap packages and it unpacks them. Each map publishes
+  from its parsed metadata (mapper credit preserved) with a shared category/tags and
+  one rights attestation; per-file results report published/skipped/failed, and
+  duplicates of your own listings (same file hash, or title+artist+mapper) are
+  skipped so re-running a batch is safe.
 - **Moderation** — report button on every map; admin queue to hide/unhide/delete maps
   and resolve reports. Hidden maps 404 for the public.
 - **Catalog contents** — the library starts empty; listings come from user uploads.
@@ -103,7 +109,8 @@ auto-deploy — use Manual Deploy → Deploy latest commit in the Render dashboa
 ## Populating the catalog
 
 Upload `.biasbeatset` packages (with the song inside) through the site's Upload
-flow while logged in. Downloads then serve the exact uploaded package, audio
+flow while logged in — bulk upload accepts many packages at once, or a `.zip`
+bundle of them. Downloads then serve the exact uploaded package, audio
 included, and the Preview button appears on cards/pages. For an existing listing,
 the owner/admin **Replace package** action swaps the file in place, keeping the
 listing id and counts.

@@ -10,17 +10,18 @@ import os
 import re
 import secrets
 import time
+import zipfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from functools import wraps
 
-from flask import (Flask, abort, flash, g, redirect, render_template, request,
-                   send_file, session, url_for)
+from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
+                   request, send_file, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 import io
 
 from db import DB
-from parsing import (CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
+from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
                      extract_package_audio, find_package_audio, parse_upload)
 from seed import RELEASE_URL, seed_catalog
 
@@ -28,6 +29,15 @@ CATEGORIES = ["K-Pop", "Community", "Other"]
 DIFFICULTY_FILTERS = ["Trainee", "Debut", "Comeback", "Encore"]
 PAGE_SIZE = 12
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,24}$")
+# Bulk upload caps: per-file cap stays MAX_UPLOAD_BYTES (25 MB).
+MAX_BULK_FILES = 20
+MAX_BULK_BYTES = 250 * 1024 * 1024
+# A .zip bundle in a bulk upload: entries inspected, beatmap packages
+# extracted, everything else ignored.
+MAX_BUNDLE_ENTRIES = 100
+# Uploads allowed per user per hour, counted per file (a 14-map batch
+# plus a duplicate-safe re-run fits comfortably).
+UPLOAD_LIMIT_PER_HOUR = 60
 
 
 def now_iso():
@@ -49,13 +59,13 @@ class RateLimiter:
     def __init__(self):
         self.hits = defaultdict(list)
 
-    def allow(self, key, limit, window_sec):
+    def allow(self, key, limit, window_sec, cost=1):
         now = time.time()
         bucket = [t for t in self.hits[key] if now - t < window_sec]
-        if len(bucket) >= limit:
+        if len(bucket) + cost > limit:
             self.hits[key] = bucket
             return False
-        bucket.append(now)
+        bucket.extend([now] * cost)
         self.hits[key] = bucket
         return True
 
@@ -82,11 +92,38 @@ def backfill_audio_metadata(db):
     return len(rows)
 
 
+def backfill_file_hashes(db):
+    """SHA-256 for rows stored before bulk-upload duplicate detection.
+    Idempotent; each legacy row is hashed once."""
+    rows = db.query(
+        "SELECT id, file_blob FROM beatmaps"
+        " WHERE file_hash IS NULL AND file_blob IS NOT NULL")
+    for row in rows:
+        digest = hashlib.sha256(bytes(row["file_blob"])).hexdigest()
+        db.execute("UPDATE beatmaps SET file_hash = ? WHERE id = ?",
+                   (digest, row["id"]))
+    return len(rows)
+
+
+def merge_tags(*tag_strings):
+    """Join comma-separated tag lists, de-duplicated case-insensitively."""
+    seen, out = set(), []
+    for tags in tag_strings:
+        for tag in (tags or "").split(","):
+            tag = tag.strip()
+            if tag and tag.lower() not in seen:
+                seen.add(tag.lower())
+                out.append(tag)
+    return ", ".join(out)[:300]
+
+
 def create_app(config=None):
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
-        MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES + 1024 * 1024,
+        # Bulk posts can carry a whole batch; per-file and per-batch
+        # caps are enforced in the upload views.
+        MAX_CONTENT_LENGTH=MAX_BULK_BYTES + 1024 * 1024,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER_EXTERNAL_URL", "").startswith("https")),
@@ -107,6 +144,7 @@ def create_app(config=None):
     # unless starter seeding is explicitly enabled (SEED_STARTER_CATALOG=1).
     seed_catalog(db, include_starters=app.config.get("SEED_STARTER_CATALOG"))
     backfill_audio_metadata(db)
+    backfill_file_hashes(db)
 
     # ---------- helpers ----------
     @app.before_request
@@ -124,7 +162,9 @@ def create_app(config=None):
     def inject():
         return {"current_user": g.get("user"), "csrf_token": session.get("csrf", ""),
                 "release_url": RELEASE_URL, "fmt_length": fmt_length,
-                "cover_hue": cover_hue, "categories": CATEGORIES}
+                "cover_hue": cover_hue, "categories": CATEGORIES,
+                "max_bulk_files": MAX_BULK_FILES,
+                "max_bulk_mb": MAX_BULK_BYTES // (1024 * 1024)}
 
     @app.after_request
     def security_headers(resp):
@@ -195,6 +235,55 @@ def create_app(config=None):
         for r in rows:
             r["difficulties"] = by_map.get(r["id"], [])
         return rows
+
+    def publish_beatmap(owner_id, mapper_name, parsed, file_name, data,
+                        title, artist, genre, category, tags, description=""):
+        """Insert a listing + difficulties from a parsed upload."""
+        audio = parsed.get("audio")
+        if audio is None and "audio" not in parsed:
+            # Pending upload parsed before previews existed.
+            audio = find_package_audio(data)
+        bid = db.insert(
+            "INSERT INTO beatmaps (owner_id, mapper_name, title, artist, genre, category,"
+            " tags, description, bpm, length_sec, file_name, file_blob, file_size,"
+            " file_hash, content_type, has_audio, audio_name, audio_mime, audio_size,"
+            " audio_checked, external_url, seed_key, hidden, downloads,"
+            " created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
+            " NULL, NULL, 0, 0, ?, ?)",
+            (owner_id, mapper_name, title, artist, genre, category, tags,
+             description, parsed["bpm"], parsed["length_sec"], file_name,
+             db.blob(data), len(data), hashlib.sha256(data).hexdigest(),
+             CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
+             1 if audio else 0,
+             audio["name"] if audio else None,
+             audio["mime"] if audio else None,
+             audio["size"] if audio else 0,
+             now_iso(), now_iso()))
+        for d in parsed["difficulties"]:
+            db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
+                       " note_count) VALUES (?, ?, ?, ?, ?)",
+                       (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
+        return bid
+
+    def find_duplicate(owner_id, parsed, mapper_name, data):
+        """Existing listing by this uploader for the same map, or None.
+
+        Exact file hash wins; title+artist+mapper catches re-exports
+        of the same chart. Makes re-running a bulk batch safe.
+        """
+        digest = hashlib.sha256(data).hexdigest()
+        row = db.query_one(
+            "SELECT id, title FROM beatmaps WHERE owner_id = ? AND file_hash = ?",
+            (owner_id, digest))
+        if row:
+            return row
+        return db.query_one(
+            "SELECT id, title FROM beatmaps WHERE owner_id = ?"
+            " AND LOWER(title) = ? AND LOWER(artist) = ?"
+            " AND LOWER(mapper_name) = ?",
+            (owner_id, parsed["title"].lower(), parsed["artist"].lower(),
+             mapper_name.lower()))
 
     # ---------- catalog ----------
     @app.route("/")
@@ -368,12 +457,21 @@ def create_app(config=None):
     def upload():
         if request.method == "POST":
             check_csrf()
-            if not limiter.allow(f"upload:{g.user['id']}", 20, 3600):
+            if not limiter.allow(f"upload:{g.user['id']}", UPLOAD_LIMIT_PER_HOUR, 3600):
                 flash("Upload limit reached for now. Try again later.", "error")
                 return render_template("upload.html"), 429
             file = request.files.get("file")
             if not file or not file.filename:
                 flash("Choose a beatmap file to upload.", "error")
+                return render_template("upload.html")
+            # Single upload stays 25 MB even though bulk requests may
+            # be larger; check before reading the body into memory.
+            file.stream.seek(0, io.SEEK_END)
+            size = file.stream.tell()
+            file.stream.seek(0)
+            if size > MAX_UPLOAD_BYTES:
+                flash("That file is too large for single upload (25 MB max). "
+                      "Use bulk upload above for a .zip bundle of beatmaps.", "error")
                 return render_template("upload.html")
             data = file.read()
             try:
@@ -415,37 +513,159 @@ def create_app(config=None):
             category = request.form.get("category") or "Community"
             if category not in CATEGORIES:
                 category = "Community"
-            ext = parsed["ext"]
-            audio = parsed.get("audio")
-            if audio is None and "audio" not in parsed:
-                # Pending upload parsed before previews existed.
-                audio = find_package_audio(bytes(pending["file_blob"]))
-            bid = db.insert(
-                "INSERT INTO beatmaps (owner_id, mapper_name, title, artist, genre, category,"
-                " tags, description, bpm, length_sec, file_name, file_blob, file_size,"
-                " content_type, has_audio, audio_name, audio_mime, audio_size,"
-                " audio_checked, external_url, seed_key, hidden, downloads,"
-                " created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
-                " NULL, NULL, 0, 0, ?, ?)",
-                (g.user["id"], g.user["username"], title, artist, genre, category, tags,
-                 description, parsed["bpm"], parsed["length_sec"], pending["file_name"],
-                 db.blob(bytes(pending["file_blob"])), len(pending["file_blob"]),
-                 CONTENT_TYPES.get(ext, "application/octet-stream"),
-                 1 if audio else 0,
-                 audio["name"] if audio else None,
-                 audio["mime"] if audio else None,
-                 audio["size"] if audio else 0,
-                 now_iso(), now_iso()))
-            for d in parsed["difficulties"]:
-                db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
-                           " note_count) VALUES (?, ?, ?, ?, ?)",
-                           (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
+            bid = publish_beatmap(
+                g.user["id"], g.user["username"], parsed, pending["file_name"],
+                bytes(pending["file_blob"]), title, artist, genre, category,
+                tags, description)
             db.execute("DELETE FROM pending_uploads WHERE id = ?", (pending["id"],))
             flash("Beatmap published!", "ok")
             return redirect(url_for("beatmap_detail", bid=bid))
         return render_template("confirm.html", parsed=parsed, token=token,
                                file_name=pending["file_name"])
+
+    @app.route("/upload/bulk", methods=["POST"])
+    @login_required
+    def upload_bulk():
+        """Publish many beatmaps in one go from their parsed metadata.
+
+        Each file is validated/published independently — one bad file
+        never fails the batch — and exact duplicates of the uploader's
+        own listings are skipped, so re-running a batch is safe. A
+        .zip bundle expands to the beatmap packages inside it. The
+        upload page's JS sends files one request at a time (progress +
+        no giant request body); a plain multi-file form post works too
+        and gets an HTML results page instead of JSON.
+        """
+        check_csrf()
+        wants_json = "application/json" in (request.headers.get("Accept") or "")
+
+        def fail(message, status=400):
+            if wants_json:
+                return jsonify({"error": message, "results": []}), status
+            flash(message, "error")
+            return render_template("upload.html"), status
+
+        if not request.form.get("rights"):
+            return fail("Please confirm you have the rights to share this content.")
+        files = [f for f in request.files.getlist("files") if f and f.filename]
+        if not files:
+            return fail("Choose at least one beatmap file to upload.")
+        category = request.form.get("category") or "K-Pop"
+        if category not in CATEGORIES:
+            category = "K-Pop"
+        shared_tags = (request.form.get("tags") or "").strip()[:300]
+
+        # Expand inputs into individual beatmaps. A .zip bundle (e.g.
+        # a folder of .biasbeatset packages zipped up) contributes one
+        # item per beatmap package inside it; other entries are
+        # ignored. Bundle-level problems become one error result and
+        # never block the rest of the batch.
+        def unsafe_entry(name):
+            parts = name.replace("\\", "/").split("/")
+            return name.startswith(("/", "\\")) or ".." in parts or ":" in parts[0]
+
+        plan, results, open_zips = [], [], []
+        for file in files:
+            name = os.path.basename(file.filename)
+            if os.path.splitext(name)[1].lower() != ".zip":
+                file.stream.seek(0, io.SEEK_END)
+                size = file.stream.tell()
+                file.stream.seek(0)
+                plan.append({"name": name, "file": file, "zip": None,
+                             "entry": None, "size": size})
+                continue
+            bundle_error = None
+            try:
+                zf = zipfile.ZipFile(file.stream)
+                infos = zf.infolist()
+                if len(infos) > MAX_BUNDLE_ENTRIES:
+                    bundle_error = (f"That bundle has too many files in it "
+                                    f"({len(infos)}; {MAX_BUNDLE_ENTRIES} max).")
+                elif any(unsafe_entry(i.filename) for i in infos):
+                    bundle_error = "That bundle contains an unsafe file path."
+                elif sum(i.file_size for i in infos) > MAX_BULK_BYTES:
+                    bundle_error = (f"That bundle expands to more than "
+                                    f"{MAX_BULK_BYTES // (1024 * 1024)} MB.")
+                else:
+                    entries = [i for i in infos if not i.filename.endswith("/")
+                               and os.path.splitext(i.filename)[1].lower()
+                               in ALLOWED_EXTS]
+                    if not entries:
+                        bundle_error = ("No beatmap packages found inside "
+                                        "that .zip bundle.")
+                    else:
+                        open_zips.append(zf)
+                        for info in entries:
+                            plan.append({"name": os.path.basename(info.filename),
+                                         "file": None, "zip": zf,
+                                         "entry": info.filename,
+                                         "size": info.file_size})
+            except zipfile.BadZipFile:
+                bundle_error = "That .zip bundle is not a valid zip file."
+            if bundle_error:
+                results.append({"file_name": name, "status": "error",
+                                "message": bundle_error, "title": "",
+                                "artist": "", "beatmap_id": None, "url": None})
+
+        try:
+            if len(plan) > MAX_BULK_FILES:
+                return fail(f"Too many beatmaps in one batch ({len(plan)}). "
+                            f"Upload at most {MAX_BULK_FILES} at a time.")
+            if sum(item["size"] for item in plan) > MAX_BULK_BYTES:
+                return fail(f"Batch exceeds the {MAX_BULK_BYTES // (1024 * 1024)}"
+                            " MB total limit — split it into smaller batches.")
+            if plan and not limiter.allow(f"upload:{g.user['id']}",
+                                          UPLOAD_LIMIT_PER_HOUR, 3600,
+                                          cost=len(plan)):
+                return fail("Upload limit reached for now. Try again later.", 429)
+
+            for item in plan:
+                name = item["name"]
+                result = {"file_name": name, "status": "error", "message": "",
+                          "title": "", "artist": "", "beatmap_id": None,
+                          "url": None}
+                try:
+                    data = (item["zip"].read(item["entry"]) if item["zip"]
+                            else item["file"].read())
+                    parsed = parse_upload(name, data)
+                    # Preserve the package's own mapper credit (e.g.
+                    # human maps shared by someone else); fall back
+                    # to the uploader.
+                    mapper = parsed["mapper"] or g.user["username"]
+                    result["title"] = parsed["title"]
+                    result["artist"] = parsed["artist"]
+                    duplicate = find_duplicate(g.user["id"], parsed, mapper, data)
+                    if duplicate:
+                        result.update(
+                            status="skipped", beatmap_id=duplicate["id"],
+                            url=url_for("beatmap_detail", bid=duplicate["id"]),
+                            message="Already in the library — skipped.")
+                    else:
+                        bid = publish_beatmap(
+                            g.user["id"], mapper, parsed, name, data,
+                            parsed["title"][:200] or "Untitled",
+                            parsed["artist"][:200],
+                            parsed["genre"][:60] or "K-Pop",
+                            category, merge_tags(parsed["tags"], shared_tags))
+                        result.update(
+                            status="published", beatmap_id=bid,
+                            url=url_for("beatmap_detail", bid=bid),
+                            message="Published.")
+                except UploadError as exc:
+                    result["message"] = str(exc)
+                except Exception:  # one bad file must not fail the batch
+                    app.logger.exception("Bulk upload failed for %s", name)
+                    result["message"] = "Could not process that file."
+                results.append(result)
+        finally:
+            for zf in open_zips:
+                zf.close()
+
+        summary = {status: sum(1 for r in results if r["status"] == status)
+                   for status in ("published", "skipped", "error")}
+        if wants_json:
+            return jsonify({"results": results, "summary": summary})
+        return render_template("bulk_results.html", results=results, summary=summary)
 
     @app.route("/beatmaps/<int:bid>/replace", methods=["GET", "POST"])
     @login_required
@@ -462,7 +682,7 @@ def create_app(config=None):
             abort(403)
         if request.method == "POST":
             check_csrf()
-            if not limiter.allow(f"upload:{g.user['id']}", 20, 3600):
+            if not limiter.allow(f"upload:{g.user['id']}", UPLOAD_LIMIT_PER_HOUR, 3600):
                 flash("Upload limit reached for now. Try again later.", "error")
                 return render_template("replace.html", bm=bm), 429
             if not request.form.get("rights"):
@@ -481,10 +701,11 @@ def create_app(config=None):
             audio = parsed.get("audio")
             db.execute(
                 "UPDATE beatmaps SET file_name = ?, file_blob = ?, file_size = ?,"
-                " content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
+                " file_hash = ?, content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
                 " audio_name = ?, audio_mime = ?, audio_size = ?, audio_checked = 1,"
                 " updated_at = ? WHERE id = ?",
                 (os.path.basename(file.filename), db.blob(data), len(data),
+                 hashlib.sha256(data).hexdigest(),
                  CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
                  parsed["bpm"], parsed["length_sec"],
                  1 if audio else 0,
@@ -624,7 +845,11 @@ def create_app(config=None):
 
     @app.errorhandler(413)
     def too_large(_):
-        flash("That file is too large (25 MB max).", "error")
+        message = (f"Upload too large (25 MB per file, "
+                   f"{MAX_BULK_BYTES // (1024 * 1024)} MB per batch).")
+        if "application/json" in (request.headers.get("Accept") or ""):
+            return jsonify({"error": message, "results": []}), 413
+        flash(message, "error")
         return redirect(url_for("upload"))
 
     return app

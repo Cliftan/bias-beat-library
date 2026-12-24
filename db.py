@@ -116,6 +116,7 @@ class DB:
                 file_name TEXT,
                 file_blob {blob},
                 file_size INTEGER NOT NULL DEFAULT 0,
+                file_hash TEXT,
                 content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
                 has_audio INTEGER NOT NULL DEFAULT 0,
                 audio_name TEXT,
@@ -180,6 +181,9 @@ class DB:
             "audio_mime": "TEXT",
             "audio_size": "INTEGER NOT NULL DEFAULT 0",
             "audio_checked": "INTEGER NOT NULL DEFAULT 0",
+            # SHA-256 of the stored package; bulk-upload duplicate
+            # detection. NULL on legacy rows until boot backfill.
+            "file_hash": "TEXT",
         },
     }
 

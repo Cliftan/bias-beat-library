@@ -47,22 +47,26 @@ def register(client, username="mapper1", password="password123"):
         follow_redirects=True)
 
 
-def make_biasbeat(title="Test Song", artist="Test Artist", keys=4, diff="Debut"):
+def make_biasbeat(title="Test Song", artist="Test Artist", keys=4, diff="Debut",
+                  creator="mapper1"):
     notes = [{"time": 1000 + i * 500, "lane": i % keys} for i in range(40)]
     chart = {"format": "biasbeat-map", "version": 1, "map": {
-        "id": "x", "title": title, "artist": artist, "creator": "mapper1",
+        "id": "x", "title": title, "artist": artist, "creator": creator,
         "difficultyName": diff, "genre": "K-Pop", "tags": ["test"], "keys": keys,
         "bpm": 120, "offsetMs": 0, "durationMs": 30000, "notes": notes}}
     return json.dumps(chart).encode()
 
 
-def make_biasbeatset():
+def make_biasbeatset(title="Test Song", artist="Test Artist", creator="mapper1"):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("debut.biasbeat", make_biasbeat())
-        zf.writestr("encore.biasbeat", make_biasbeat(keys=7, diff="Encore"))
+        zf.writestr("debut.biasbeat",
+                    make_biasbeat(title, artist, creator=creator))
+        zf.writestr("encore.biasbeat",
+                    make_biasbeat(title, artist, keys=7, diff="Encore",
+                                  creator=creator))
         zf.writestr("manifest.json", json.dumps(
-            {"format": "biasbeat-set", "title": "Test Song", "artist": "Test Artist",
+            {"format": "biasbeat-set", "title": title, "artist": artist,
              "charts": ["debut.biasbeat", "encore.biasbeat"], "audio": None}))
     return buf.getvalue()
 
@@ -564,6 +568,139 @@ def test_replace_package_permissions_and_admin_seed_swap(client, app):
     with zipfile.ZipFile(io.BytesIO(
             client.get(f"/beatmaps/{starter}/download").data)) as zf:
         assert "song.wav" in zf.namelist()
+
+
+# ---------- bulk upload ----------
+
+def bulk_upload(client, files, rights=True, json_response=False, **fields):
+    """files: [(bytes, filename)]; posts like the upload page form."""
+    form = {"csrf_token": csrf(client),
+            "files": [(io.BytesIO(data), name) for data, name in files]}
+    if rights:
+        form["rights"] = "on"
+    form.update(fields)
+    headers = {"Accept": "application/json"} if json_response else {}
+    return client.post("/upload/bulk", data=form,
+                       content_type="multipart/form-data", headers=headers)
+
+
+def test_bulk_upload_mixed_batch(client, app):
+    register(client, username="bulkmapper")
+    db = app.extensions["db"]
+    before = db.query_one("SELECT COUNT(*) AS n FROM beatmaps")["n"]
+    resp = bulk_upload(client, [
+        (make_biasbeatset("Bulk One", "Artist A"), "one.biasbeatset"),
+        (make_biasbeatset("Bulk Two", "Artist B", creator="fvrex"),
+         "two.biasbeatset"),
+        (b"not a zip", "broken.biasbeatset"),
+    ], category="K-Pop", tags="bulk-test")
+    assert resp.status_code == 200
+    html = resp.data.decode()
+    assert "2 published" in html and "1 failed" in html
+    assert "Bulk One" in html and "Bulk Two" in html
+    assert db.query_one("SELECT COUNT(*) AS n FROM beatmaps")["n"] == before + 2
+    assert f"{before + 2} results" in client.get("/").data.decode()
+    # Parsed metadata is used as-is: mapper credit preserved, shared
+    # category applied, shared tags appended to the package's own.
+    row = db.query_one("SELECT * FROM beatmaps WHERE title = 'Bulk Two'")
+    assert row["mapper_name"] == "fvrex"
+    assert row["category"] == "K-Pop"
+    assert "bulk-test" in row["tags"] and "test" in row["tags"]
+    assert row["file_hash"] == hashlib.sha256(
+        make_biasbeatset("Bulk Two", "Artist B", creator="fvrex")).hexdigest()
+
+
+def test_bulk_upload_duplicate_rerun_skipped(client, app):
+    register(client, username="bulkdup")
+    files = [(make_biasbeatset("Dup Song", "Artist A"), "dup.biasbeatset")]
+    resp = bulk_upload(client, files, json_response=True)
+    assert resp.json["summary"] == {"published": 1, "skipped": 0, "error": 0}
+    bid = resp.json["results"][0]["beatmap_id"]
+    assert resp.json["results"][0]["url"] == f"/beatmaps/{bid}"
+    # Re-running the same batch skips instead of duplicating.
+    resp = bulk_upload(client, files, json_response=True)
+    assert resp.json["summary"] == {"published": 0, "skipped": 1, "error": 0}
+    assert resp.json["results"][0]["beatmap_id"] == bid
+    db = app.extensions["db"]
+    assert db.query_one(
+        "SELECT COUNT(*) AS n FROM beatmaps WHERE title = 'Dup Song'")["n"] == 1
+
+
+def test_bulk_upload_rights_required_and_login(client, app):
+    assert client.post("/upload/bulk", data={}).status_code == 302
+    register(client, username="bulkrights")
+    db = app.extensions["db"]
+    before = db.query_one("SELECT COUNT(*) AS n FROM beatmaps")["n"]
+    resp = bulk_upload(client, [(make_biasbeatset(), "x.biasbeatset")],
+                       rights=False, json_response=True)
+    assert resp.status_code == 400
+    assert "rights" in resp.json["error"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM beatmaps")["n"] == before
+
+
+def test_bulk_upload_batch_cap(client):
+    register(client, username="bulkcap")
+    files = [(make_biasbeatset(f"Song {i}", "A"), f"s{i}.biasbeatset")
+             for i in range(21)]
+    resp = bulk_upload(client, files, json_response=True)
+    assert resp.status_code == 400
+    assert "Too many beatmaps" in resp.json["error"]
+
+
+def make_bundle(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in entries:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_bulk_upload_zip_bundle(client, app):
+    register(client, username="bundler")
+    bundle = make_bundle([
+        ("NewJeans-Hype-Boy.biasbeatset",
+         make_biasbeatset("Bundle One", "Artist A")),
+        ("subfolder/IVE-LOVE-DIVE.biasbeatset",
+         make_biasbeatset("Bundle Two", "Artist B")),
+        ("README.txt", b"junk that should be ignored"),
+        ("cover.jpg", b"\xff\xd8fake"),
+    ])
+    resp = bulk_upload(client, [(bundle, "BiasBeat-All-My-Maps.zip")],
+                       json_response=True)
+    assert resp.status_code == 200
+    assert resp.json["summary"] == {"published": 2, "skipped": 0, "error": 0}
+    names = [r["file_name"] for r in resp.json["results"]]
+    assert names == ["NewJeans-Hype-Boy.biasbeatset", "IVE-LOVE-DIVE.biasbeatset"]
+    db = app.extensions["db"]
+    assert db.query_one(
+        "SELECT COUNT(*) AS n FROM beatmaps WHERE title LIKE 'Bundle %'")["n"] == 2
+    # Re-uploading the same bundle skips both (duplicate protection).
+    resp = bulk_upload(client, [(bundle, "BiasBeat-All-My-Maps.zip")],
+                       json_response=True)
+    assert resp.json["summary"] == {"published": 0, "skipped": 2, "error": 0}
+
+
+def test_bulk_upload_bundle_traversal_rejected(client, app):
+    register(client, username="bundletrav")
+    bundle = make_bundle([
+        ("../evil.biasbeatset", make_biasbeatset("Evil", "Artist A")),
+        ("good.biasbeatset", make_biasbeatset("Good", "Artist B")),
+    ])
+    resp = bulk_upload(client, [(bundle, "evil.zip")], json_response=True)
+    assert resp.status_code == 200
+    assert resp.json["summary"] == {"published": 0, "skipped": 0, "error": 1}
+    assert "unsafe" in resp.json["results"][0]["message"]
+    db = app.extensions["db"]
+    assert db.query_one(
+        "SELECT COUNT(*) AS n FROM beatmaps WHERE title IN ('Evil', 'Good')"
+    )["n"] == 0
+    # A bundle with no beatmaps inside is a clear per-file error too,
+    # and doesn't block a valid file in the same batch.
+    resp = bulk_upload(client, [
+        (make_bundle([("notes.txt", b"hi")]), "empty.zip"),
+        (make_biasbeatset("Still Works", "Artist C"), "ok.biasbeatset"),
+    ], json_response=True)
+    assert resp.json["summary"] == {"published": 1, "skipped": 0, "error": 1}
 
 
 def test_pages_and_health(client):

@@ -110,3 +110,13 @@ footer{border-top:1px solid var(--border);padding:1.5rem;text-align:center;color
 .preview-progress{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.12)}
 .preview-progress span{display:block;height:100%;width:0;
   background:linear-gradient(90deg,var(--accent),var(--cyan));transition:width .2s linear}
+.bulk-list{list-style:none;margin:.8rem 0;padding:0}
+.bulk-item{display:flex;flex-wrap:wrap;gap:.4rem .8rem;align-items:baseline;
+  justify-content:space-between;padding:.45rem .7rem;border:1px solid var(--border);
+  border-radius:.6rem;margin:.4rem 0;background:var(--panel2)}
+.bulk-name{font-weight:600;overflow-wrap:anywhere}
+.bulk-status{color:var(--muted);font-size:.9rem}
+.bulk-item.published{border-color:#1f7a4d}
+.bulk-item.skipped{border-color:#8a6d1f}
+.bulk-item.error{border-color:#8c2547}
+.bulk-detail{font-size:.85rem;margin-top:.2rem}

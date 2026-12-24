@@ -73,7 +73,8 @@
 })();
 
 // Drag-over styling for the upload dropzone; everything else is server-rendered.
-document.querySelectorAll(".dropzone").forEach(function (zone) {
+// The bulk dropzone manages its own file list below.
+document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(function (zone) {
   ["dragenter", "dragover"].forEach(function (ev) {
     zone.addEventListener(ev, function (e) { e.preventDefault(); zone.classList.add("drag"); });
   });
@@ -85,3 +86,189 @@ document.querySelectorAll(".dropzone").forEach(function (zone) {
     if (input && e.dataTransfer.files.length) input.files = e.dataTransfer.files;
   });
 });
+
+// Bulk upload: maintain a removable file list, then send files one
+// request at a time (progress per file, no giant request body, and a
+// failure mid-batch keeps what already published — duplicates are
+// skipped server-side, so re-running is safe). Without JS the form
+// still posts all files at once to the same endpoint.
+(function () {
+  var form = document.getElementById("bulk-form");
+  if (!form) return;
+  var input = document.getElementById("bulk-files");
+  var zone = form.querySelector("[data-bulk-dropzone]");
+  var list = document.getElementById("bulk-list");
+  var summary = document.getElementById("bulk-summary");
+  var submit = document.getElementById("bulk-submit");
+  var resultsBox = document.getElementById("bulk-results");
+  var selected = [];   // [{file, li, statusEl}]
+  var uploading = false;
+  var MAX_FILES = 20, MAX_BYTES = 250 * 1024 * 1024;
+
+  function fmtSize(bytes) {
+    return bytes >= 1024 * 1024
+      ? (bytes / (1024 * 1024)).toFixed(1) + " MB"
+      : Math.max(1, Math.round(bytes / 1024)) + " KB";
+  }
+  function renderSummary() {
+    if (!selected.length) { summary.textContent = ""; return; }
+    var total = selected.reduce(function (n, e) { return n + e.file.size; }, 0);
+    summary.textContent = selected.length + " file(s), " + fmtSize(total) + " total" +
+      (selected.length > MAX_FILES ? " — over the " + MAX_FILES + "-file batch limit" : "") +
+      (total > MAX_BYTES ? " — over the 250 MB batch limit" : "");
+  }
+  function addFiles(fileList) {
+    Array.prototype.forEach.call(fileList, function (file) {
+      var dupe = selected.some(function (e) {
+        return e.file.name === file.name && e.file.size === file.size;
+      });
+      if (dupe) return;
+      var li = document.createElement("li");
+      li.className = "bulk-item";
+      var name = document.createElement("span");
+      name.className = "bulk-name";
+      name.textContent = file.name + " (" + fmtSize(file.size) + ")";
+      var status = document.createElement("span");
+      status.className = "bulk-status";
+      var remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "linkbtn danger";
+      remove.textContent = "Remove";
+      remove.setAttribute("aria-label", "Remove " + file.name);
+      var entry = { file: file, li: li, statusEl: status };
+      remove.addEventListener("click", function () {
+        if (uploading) return;
+        selected = selected.filter(function (e) { return e !== entry; });
+        li.remove();
+        renderSummary();
+      });
+      li.appendChild(name);
+      li.appendChild(status);
+      li.appendChild(remove);
+      list.appendChild(li);
+      selected.push(entry);
+    });
+    renderSummary();
+  }
+
+  input.addEventListener("change", function () {
+    addFiles(input.files);
+    input.value = "";  // allow re-picking; `selected` is the source of truth
+  });
+  ["dragenter", "dragover"].forEach(function (ev) {
+    zone.addEventListener(ev, function (e) { e.preventDefault(); zone.classList.add("drag"); });
+  });
+  ["dragleave", "drop"].forEach(function (ev) {
+    zone.addEventListener(ev, function (e) { e.preventDefault(); zone.classList.remove("drag"); });
+  });
+  zone.addEventListener("drop", function (e) { addFiles(e.dataTransfer.files); });
+
+  function setStatus(entry, text, cls) {
+    entry.li.className = "bulk-item" + (cls ? " " + cls : "");
+    entry.statusEl.textContent = text;
+  }
+
+  form.addEventListener("submit", function (e) {
+    if (!selected.length) return;  // let the server flash the error
+    e.preventDefault();
+    if (uploading) return;
+    if (!form.querySelector('[name="rights"]').checked) {
+      summary.textContent = "Please confirm you have the rights to share this content.";
+      return;
+    }
+    uploading = true;
+    submit.disabled = true;
+    submit.textContent = "Publishing…";
+    resultsBox.textContent = "";
+    var counts = { published: 0, skipped: 0, error: 0 };
+    var queue = selected.slice();
+
+    function next() {
+      var entry = queue.shift();
+      if (!entry) {
+        uploading = false;
+        submit.disabled = false;
+        submit.textContent = "Publish all";
+        var p = document.createElement("p");
+        p.textContent = counts.published + " published · " + counts.skipped +
+          " skipped as duplicates · " + counts.error + " failed. ";
+        var a = document.createElement("a");
+        a.href = "/";
+        a.textContent = "Browse the catalog";
+        p.appendChild(a);
+        resultsBox.appendChild(p);
+        return;
+      }
+      setStatus(entry, "⏳ Uploading…", "");
+      var data = new FormData();
+      data.append("csrf_token", form.querySelector('[name="csrf_token"]').value);
+      data.append("category", form.querySelector('[name="category"]').value);
+      data.append("tags", form.querySelector('[name="tags"]').value);
+      data.append("rights", "on");
+      data.append("files", entry.file);
+      fetch(form.action, {
+        method: "POST",
+        body: data,
+        headers: { "Accept": "application/json" },
+        credentials: "same-origin"
+      }).then(function (resp) {
+        return resp.json().catch(function () { return null; }).then(function (json) {
+          return { ok: resp.ok, json: json };
+        });
+      }).then(function (r) {
+        var results = (r.json && r.json.results) || [];
+        if (!results.length) {
+          counts.error++;
+          setStatus(entry, "❌ " + ((r.json && r.json.error) || "Upload failed."), "error");
+          return;
+        }
+        // One selected file can be a .zip bundle -> many results.
+        entry.statusEl.textContent = "";
+        var tally = { published: 0, skipped: 0, error: 0 };
+        results.forEach(function (result) {
+          counts[result.status]++;
+          tally[result.status]++;
+          if (results.length > 1 || result.status !== "published") {
+            var line = document.createElement("div");
+            line.className = "bulk-detail";
+            var icon = result.status === "published" ? "✅"
+              : result.status === "skipped" ? "⏭️" : "❌";
+            line.textContent = icon + " " + result.file_name +
+              (result.status === "published" ? " — published"
+               : " — " + result.message) + " ";
+            if (result.url) {
+              var link = document.createElement("a");
+              link.href = result.url;
+              link.textContent = result.status === "published" ? "View" : "View existing";
+              line.appendChild(link);
+            }
+            entry.statusEl.appendChild(line);
+          }
+        });
+        if (results.length === 1 && results[0].status === "published") {
+          setStatus(entry, "✅ Published", "published");
+          if (results[0].url) {
+            var link = document.createElement("a");
+            link.href = results[0].url;
+            link.textContent = "View";
+            entry.statusEl.appendChild(document.createTextNode(" — "));
+            entry.statusEl.appendChild(link);
+          }
+        } else {
+          entry.li.className = "bulk-item " +
+            (tally.error && !tally.published ? "error"
+             : tally.published ? "published" : "skipped");
+          entry.statusEl.insertBefore(
+            document.createTextNode(
+              tally.published + " published · " + tally.skipped +
+              " skipped · " + tally.error + " failed"),
+            entry.statusEl.firstChild);
+        }
+      }).catch(function () {
+        counts.error++;
+        setStatus(entry, "❌ Network error — re-running the batch is safe.", "error");
+      }).then(next);
+    }
+    next();
+  });
+})();
