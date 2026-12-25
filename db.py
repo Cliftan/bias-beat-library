@@ -152,6 +152,13 @@ class DB:
                 status TEXT NOT NULL DEFAULT 'open',
                 created_at TEXT NOT NULL
             )""",
+            # Persistent key/value markers for one-time boot jobs
+            # (e.g. the Dec 2026 full catalog wipe in seed.py), so a
+            # job runs exactly once across restarts/deploys.
+            """CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""",
             f"""CREATE TABLE IF NOT EXISTS pending_uploads (
                 id {pk},
                 token TEXT NOT NULL UNIQUE,

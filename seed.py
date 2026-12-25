@@ -13,6 +13,11 @@ cleanup_ingame_listings() deletes any such legacy rows on boot.
 cleanup_example_listings() deletes the 6 human osu!mania example sets
 the owner uploaded for reference and later asked to remove, keeping
 only maps credited to Cliftan.
+
+wipe_all_listings_once() is a ONE-TIME full catalog wipe (owner asked
+to delete everything and re-upload fresh). It is gated by a persistent
+app_meta marker so it can never run again on later boots/deploys and
+delete the re-uploaded catalog. User accounts are preserved.
 """
 import glob
 import os
@@ -104,6 +109,37 @@ def cleanup_example_listings(db):
     return _delete_ids(db, ids)
 
 
+# Marker key for the one-time full catalog wipe requested 2026-12-24
+# ("delete everything in current lib, im gonna re upload").
+WIPE_ALL_LISTINGS_MARKER = "wipe_all_listings_2026_12_24"
+
+
+def wipe_all_listings_once(db):
+    """Delete ALL beatmap listings exactly once; preserve user accounts.
+
+    The first boot after this code deploys deletes every beatmap plus
+    its difficulties/favourites/reports, then records a marker row in
+    app_meta. Every later boot sees the marker and no-ops, so the
+    owner's re-uploaded catalog survives restarts and deploys.
+
+    The marker is written AFTER the deletes: if the process dies
+    mid-wipe, the next boot simply re-runs the (idempotent) wipe
+    before the site serves traffic, rather than leaving a half-wiped
+    catalog that can never be cleaned. Returns listings deleted
+    (0 when the marker was already present)."""
+    db.execute("CREATE TABLE IF NOT EXISTS app_meta"
+               " (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    done = db.query_one("SELECT value FROM app_meta WHERE key = ?",
+                        (WIPE_ALL_LISTINGS_MARKER,))
+    if done:
+        return 0
+    ids = [r["id"] for r in db.query("SELECT id FROM beatmaps")]
+    deleted = _delete_ids(db, ids)
+    db.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)",
+               (WIPE_ALL_LISTINGS_MARKER, _now()))
+    return deleted
+
+
 def cleanup_ingame_listings(db):
     """Delete legacy seeded in-game listings. Idempotent; safe every boot."""
     return _delete_by_seed_keys(db, REMOVED_INGAME_SEED_KEYS)
@@ -164,6 +200,9 @@ def seed_catalog(db, include_starters=None):
     """
     cleanup_ingame_listings(db)
     cleanup_example_listings(db)
+    # One-time full wipe (marker-gated; no-op after first run). Runs
+    # before the starter-seeding branch so an opt-in seed still works.
+    wipe_all_listings_once(db)
     if include_starters is None:
         include_starters = starter_seeding_enabled()
     if not include_starters:

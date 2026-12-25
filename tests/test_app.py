@@ -307,6 +307,67 @@ def test_example_listings_cleaned_on_boot(app, tmp_path):
         assert db2.query_one("SELECT COUNT(*) AS n FROM reports")["n"] == 0
 
 
+def test_wipe_all_listings_once_on_boot(app, tmp_path):
+    """One-time full wipe: first boot with no marker deletes every
+    listing + children but keeps user accounts; after the owner
+    re-uploads, later boots must NOT delete the new catalog."""
+    db = app.extensions["db"]
+    # Simulate the pre-wipe production DB: listings exist, no marker yet
+    # (the fixture boot already wrote one; remove it to replay).
+    db.execute("DELETE FROM app_meta WHERE key = 'wipe_all_listings_2026_12_24'")
+    db.execute("DELETE FROM beatmaps")  # drop seeded starters for a clean count
+    insert = ("INSERT INTO beatmaps (owner_id, mapper_name, title, artist,"
+              " category, created_at, updated_at)"
+              " VALUES (?, ?, ?, ?, 'K-Pop', '2026-12-24', '2026-12-24')")
+    uid = db.insert(
+        "INSERT INTO users (username, username_lower, password_hash, is_admin,"
+        " created_at) VALUES ('Cliftan', 'cliftan', 'x', 1, '2026-12-24')")
+    other_uid = db.insert(
+        "INSERT INTO users (username, username_lower, password_hash, created_at)"
+        " VALUES ('fan3', 'fan3', 'x', '2026-12-24')")
+    bids = [db.insert(insert, (uid, "Cliftan", f"Song {i}", "Artist"))
+            for i in range(3)]
+    for bid in bids:
+        db.execute("INSERT INTO difficulties (beatmap_id, name, keys)"
+                   " VALUES (?, 'Debut', 4)", (bid,))
+    db.execute("INSERT INTO favourites (user_id, beatmap_id, created_at)"
+               " VALUES (?, ?, '2026-12-24')", (other_uid, bids[0]))
+    db.execute("INSERT INTO reports (beatmap_id, reporter_id, reason, created_at)"
+               " VALUES (?, ?, 'test', '2026-12-24')", (bids[0], other_uid))
+
+    def reboot():
+        return create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                           "SQLITE_PATH": str(tmp_path / "test.db"),
+                           "ADMIN_USERNAME": "Cliftan"})
+
+    app2 = reboot()  # wipe runs here
+    db2 = app2.extensions["db"]
+    client2 = app2.test_client()
+    for bid in bids:
+        assert client2.get(f"/beatmaps/{bid}").status_code == 404
+    for table in ("beatmaps", "difficulties", "favourites", "reports"):
+        assert db2.query_one(f"SELECT COUNT(*) AS n FROM {table}")["n"] == 0, table
+    # Accounts (incl. admin) preserved.
+    users = db2.query("SELECT username, is_admin FROM users ORDER BY username")
+    assert [(u["username"], u["is_admin"]) for u in users] == [
+        ("Cliftan", 1), ("fan3", 0)]
+    assert db2.query_one(
+        "SELECT value FROM app_meta"
+        " WHERE key = 'wipe_all_listings_2026_12_24'") is not None
+
+    # Owner re-uploads; subsequent boots/deploys must not wipe again.
+    new_id = db2.insert(insert, (uid, "Cliftan", "HEADACHE", "izna"))
+    db2.execute("INSERT INTO difficulties (beatmap_id, name, keys)"
+                " VALUES (?, 'Spotlight', 4)", (new_id,))
+    for _ in range(2):
+        app3 = reboot()
+        assert app3.test_client().get(f"/beatmaps/{new_id}").status_code == 200
+        db3 = app3.extensions["db"]
+        assert db3.query_one("SELECT COUNT(*) AS n FROM beatmaps")["n"] == 1
+        assert db3.query_one("SELECT COUNT(*) AS n FROM difficulties")["n"] == 1
+        assert db3.query_one("SELECT COUNT(*) AS n FROM users")["n"] == 2
+
+
 def test_seed_download_increments(client, app):
     db = app.extensions["db"]
     bm = db.query_one("SELECT * FROM beatmaps WHERE seed_key LIKE 'starter-%' LIMIT 1")
