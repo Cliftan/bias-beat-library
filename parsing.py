@@ -274,6 +274,54 @@ def extract_package_audio(data, entry_name):
         return None
 
 
+def _mp3_frame_sync(data, pos):
+    """Next plausible MPEG audio frame header at/after pos, or None."""
+    limit = min(len(data) - 4, pos + 256 * 1024)
+    i = max(0, pos)
+    while i <= limit:
+        if data[i] == 0xFF and (data[i + 1] & 0xE0) == 0xE0:
+            version = (data[i + 1] >> 3) & 0x03
+            layer = (data[i + 1] >> 1) & 0x03
+            bitrate = (data[i + 2] >> 4) & 0x0F
+            rate = (data[i + 2] >> 2) & 0x03
+            if version != 1 and layer != 0 and bitrate not in (0, 15) \
+                    and rate != 3:
+                return i
+        i += 1
+    return None
+
+
+def make_preview_clip(audio, mime, duration_sec):
+    """Cut a ~30s preview clip starting ~25% into an MP3.
+
+    Serving a pre-cut clip means the player never has to seek into a
+    multi-MB stream (each range request used to re-fetch the whole
+    package blob from the DB and re-extract the audio, so previews
+    took seconds to start — long enough that a second click paused
+    the pending load and nothing ever played). MP3 frames are
+    self-synchronizing, so a byte slice aligned to a frame header
+    plays standalone in browsers. Returns None for non-MP3 audio or
+    short tracks, where the full file is served instead.
+    """
+    if not audio or mime != "audio/mpeg":
+        return None
+    try:
+        duration = float(duration_sec or 0)
+    except (TypeError, ValueError):
+        return None
+    if duration <= 35 or len(audio) < 64 * 1024:
+        return None
+    start = _mp3_frame_sync(audio, int(len(audio) * 0.25))
+    if start is None:
+        return None
+    end_pos = start + int(len(audio) * 30.0 / duration)
+    if end_pos >= len(audio):
+        return bytes(audio[start:])
+    end = _mp3_frame_sync(audio, end_pos)
+    clip = bytes(audio[start:end]) if end else bytes(audio[start:end_pos])
+    return clip if len(clip) >= 32 * 1024 else None
+
+
 def _parse_package(data, ext):
     if data[:2] != b"PK":
         raise UploadError("That package is not a valid zip file.")

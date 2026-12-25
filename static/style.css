@@ -105,6 +105,7 @@ footer{border-top:1px solid var(--border);padding:1.5rem;text-align:center;color
 .preview-btn:hover{border-color:var(--accent);background:rgba(255,79,163,.16)}
 .preview-btn:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 .preview-btn.playing{border-color:var(--accent);background:rgba(255,79,163,.22)}
+.preview-btn.loading{opacity:.75;cursor:wait}
 .preview-btn.block{display:flex;width:100%;justify-content:center;margin:.6rem 0;padding:.6rem 1.3rem .75rem;font-size:1rem}
 .preview-icon{font-size:.8em;line-height:1}
 .preview-progress{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.12)}

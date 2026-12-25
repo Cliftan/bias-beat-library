@@ -14,10 +14,11 @@ game, create an account, and upload your own charts.
   BPM/length, download + favourite counts.
 - **Song previews** — when an uploaded package contains audio (mp3/ogg/wav/m4a),
   its catalog card and beatmap page get a ▶ Preview button. Like osu!, playback
-  starts ~25% into the track and stops after 30 s (the full audio entry is served
-  from `GET /beatmaps/<id>/preview` with HTTP range support; the 30 s clip is
-  enforced by the player, since slicing an mp3 server-side without transcoding is
-  unreliable). Charts-only listings simply have no preview button.
+  starts ~25% into the track and stops after 30 s. For MP3s a ~30 s clip is
+  pre-cut at upload (frame-aligned byte slice, stored as `preview_blob`) and
+  served from `GET /beatmaps/<id>/preview`, so playback starts immediately
+  with no seeking; other formats serve the full audio entry with HTTP range
+  support and the player seeks. Charts-only listings have no preview button.
 - **Replace package** — a listing's owner (or admin) can swap the file behind it
   from the beatmap page or My maps, keeping the listing id, download/favourite
   counts and favourites. Difficulties, BPM/length and preview audio are re-parsed

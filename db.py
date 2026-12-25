@@ -123,6 +123,9 @@ class DB:
                 audio_mime TEXT,
                 audio_size INTEGER NOT NULL DEFAULT 0,
                 audio_checked INTEGER NOT NULL DEFAULT 0,
+                preview_blob {blob},
+                preview_size INTEGER NOT NULL DEFAULT 0,
+                preview_checked INTEGER NOT NULL DEFAULT 0,
                 external_url TEXT,
                 seed_key TEXT UNIQUE,
                 hidden INTEGER NOT NULL DEFAULT 0,
@@ -188,6 +191,11 @@ class DB:
             "audio_mime": "TEXT",
             "audio_size": "INTEGER NOT NULL DEFAULT 0",
             "audio_checked": "INTEGER NOT NULL DEFAULT 0",
+            # Pre-cut ~30s preview clip (see parsing.make_preview_clip);
+            # {blob} is substituted per-backend in _migrate.
+            "preview_blob": "{blob}",
+            "preview_size": "INTEGER NOT NULL DEFAULT 0",
+            "preview_checked": "INTEGER NOT NULL DEFAULT 0",
             # SHA-256 of the stored package; bulk-upload duplicate
             # detection. NULL on legacy rows until boot backfill.
             "file_hash": "TEXT",
@@ -207,4 +215,6 @@ class DB:
             existing = self._existing_columns(table)
             for name, decl in columns.items():
                 if name not in existing:
+                    decl = decl.replace(
+                        "{blob}", "BYTEA" if self.is_postgres else "BLOB")
                     self.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")

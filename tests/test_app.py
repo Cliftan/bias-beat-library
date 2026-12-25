@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app import create_app  # noqa: E402
 from parsing import (UploadError, extract_package_audio,  # noqa: E402
-                     find_package_audio, parse_upload)
+                     find_package_audio, make_preview_clip, parse_upload)
 
 
 @pytest.fixture()
@@ -535,6 +535,92 @@ def test_preview_for_package_with_audio(client, app):
     assert resp.status_code == 206
     assert resp.data == wav[:100]
     assert resp.headers["Content-Range"] == f"bytes 0-99/{len(wav)}"
+
+
+def make_mp3(frames=4000):
+    """Synthetic MP3 frame stream (valid headers, silent payload)."""
+    frame = b"\xff\xfb\x90\x00" + b"\x00" * 413
+    return frame * frames
+
+
+def test_preview_clip_cut_and_served(client, app):
+    """MP3 listings store a pre-cut ~30s clip; the endpoint serves
+    the clip (not the full song) and the button is marked data-clip
+    so the player plays immediately without seeking."""
+    register(client)
+    mp3 = make_mp3()
+    package = make_biasbeatset(duration_ms=180000, audio=mp3,
+                               audio_name="song.mp3")
+    bid = upload_and_publish(client, package, "clip.biasbeatset")
+    db = app.extensions["db"]
+    row = db.query_one(
+        "SELECT preview_size, preview_checked FROM beatmaps WHERE id = ?",
+        (bid,))
+    assert row["preview_checked"] == 1 and row["preview_size"] > 0
+    # ~30s of a 180s track, starting ~25% in.
+    assert row["preview_size"] < len(mp3) // 3
+    detail = client.get(f"/beatmaps/{bid}").data.decode()
+    assert 'data-clip="1"' in detail
+    resp = client.get(f"/beatmaps/{bid}/preview")
+    assert resp.status_code == 200
+    assert resp.content_type.startswith("audio/mpeg")
+    assert len(resp.data) == row["preview_size"]
+    assert resp.data[0] == 0xFF and (resp.data[1] & 0xE0) == 0xE0
+    resp = client.get(f"/beatmaps/{bid}/preview",
+                      headers={"Range": "bytes=0-99"})
+    assert resp.status_code == 206 and len(resp.data) == 100
+
+
+def test_make_preview_clip_units():
+    mp3 = make_mp3()
+    clip = make_preview_clip(mp3, "audio/mpeg", 180)
+    assert clip and len(clip) < len(mp3) // 3
+    assert make_preview_clip(mp3, "audio/wav", 180) is None
+    assert make_preview_clip(mp3, "audio/mpeg", 30) is None  # short
+    assert make_preview_clip(b"not mp3" * 10000, "audio/mpeg", 180) is None
+    assert make_preview_clip(None, "audio/mpeg", 180) is None
+
+
+def test_preview_clip_backfill_on_boot(client, app, tmp_path):
+    """Rows stored before clips existed get one cut on boot (in the
+    background thread); the endpoint then serves the clip."""
+    db = app.extensions["db"]
+    package = make_biasbeatset(duration_ms=180000, audio=make_mp3(),
+                               audio_name="song.mp3")
+    bid = db.insert(
+        "INSERT INTO beatmaps (mapper_name, title, artist, category, file_name,"
+        " file_blob, file_size, content_type, has_audio, audio_name,"
+        " audio_mime, audio_size, audio_checked, length_sec,"
+        " created_at, updated_at)"
+        " VALUES ('mapper1', 'Legacy MP3', 'Someone', 'Community',"
+        " 'legacy.biasbeatset', ?, ?, 'application/zip', 1, 'song.mp3',"
+        " 'audio/mpeg', ?, 1, 180, '2026-12-24', '2026-12-24')",
+        (db.blob(package), len(package), len(make_mp3())))
+    app2 = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                       "SQLITE_PATH": str(tmp_path / "test.db"),
+                       "ADMIN_USERNAME": "Cliftan"})
+    app2.extensions["preview_clip_thread"].join(timeout=30)
+    row = app2.extensions["db"].query_one(
+        "SELECT preview_size, preview_checked FROM beatmaps WHERE id = ?",
+        (bid,))
+    assert row["preview_checked"] == 1 and row["preview_size"] > 0
+    resp = app2.test_client().get(f"/beatmaps/{bid}/preview")
+    assert resp.status_code == 200
+    assert len(resp.data) == row["preview_size"]
+
+
+def test_preview_player_loading_state():
+    """Regression: the button said "Pause" while the preview was
+    still loading (seconds on the free tier), so a second click
+    paused the pending load and nothing ever played. The player
+    must show a loading state, seek before playing on the
+    full-audio fallback, and ignore AbortError interruptions."""
+    js = open(os.path.join(os.path.dirname(__file__), "..", "static",
+                           "app.js")).read()
+    assert "Loading…" in js
+    assert "dataset.clip" in js
+    assert "AbortError" in js
+    assert '"seeked"' in js
 
 
 def test_download_preview_chunks_are_bytes(client, app):

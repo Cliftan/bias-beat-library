@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import zipfile
 from collections import defaultdict
@@ -23,7 +24,8 @@ import io
 
 from db import DB
 from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
-                     extract_package_audio, find_package_audio, parse_upload)
+                     extract_package_audio, find_package_audio,
+                     make_preview_clip, parse_upload)
 from seed import RELEASE_URL, seed_catalog
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
@@ -48,7 +50,8 @@ BEATMAP_COLUMNS = (
     "id", "owner_id", "mapper_name", "title", "artist", "genre",
     "category", "tags", "description", "bpm", "length_sec", "file_name",
     "file_size", "file_hash", "content_type", "has_audio", "audio_name",
-    "audio_mime", "audio_size", "audio_checked", "external_url",
+    "audio_mime", "audio_size", "audio_checked", "preview_size",
+    "external_url",
     "seed_key", "hidden", "downloads", "created_at", "updated_at",
 )
 
@@ -116,6 +119,47 @@ def backfill_audio_metadata(db):
     return len(ids)
 
 
+def build_preview_clip(data, audio, length_sec):
+    """Pre-cut preview clip bytes for a package, or None."""
+    if not data or not audio:
+        return None
+    raw = extract_package_audio(data, audio["name"])
+    if not raw:
+        return None
+    return make_preview_clip(raw, audio.get("mime"), length_sec)
+
+
+def backfill_preview_clips(db):
+    """Cut preview clips for rows stored before clips existed.
+
+    One package blob at a time; each row is inspected once
+    (preview_checked). Runs in a background thread on boot so a
+    catalog of large packages cannot delay startup/health checks —
+    the preview endpoint falls back to the full audio until a
+    row's clip lands.
+    """
+    ids = [r["id"] for r in db.query(
+        "SELECT id FROM beatmaps WHERE has_audio = 1"
+        " AND preview_checked = 0")]
+    for bid in ids:
+        row = db.query_one(
+            "SELECT file_blob, audio_name, audio_mime, length_sec"
+            " FROM beatmaps WHERE id = ?", (bid,))
+        clip = None
+        if row and row["file_blob"] and row["audio_name"]:
+            clip = build_preview_clip(
+                row["file_blob"],
+                {"name": row["audio_name"], "mime": row["audio_mime"]},
+                row["length_sec"])
+        del row
+        db.execute(
+            "UPDATE beatmaps SET preview_blob = ?, preview_size = ?,"
+            " preview_checked = 1 WHERE id = ?",
+            (db.blob(clip) if clip else None,
+             len(clip) if clip else 0, bid))
+    return len(ids)
+
+
 def backfill_file_hashes(db):
     """SHA-256 for rows stored before bulk-upload duplicate detection.
     Idempotent; each legacy row is hashed once."""
@@ -177,6 +221,11 @@ def create_app(config=None):
     seed_catalog(db, include_starters=app.config.get("SEED_STARTER_CATALOG"))
     backfill_audio_metadata(db)
     backfill_file_hashes(db)
+    clip_thread = threading.Thread(
+        target=backfill_preview_clips, args=(db,), daemon=True,
+        name="preview-clip-backfill")
+    clip_thread.start()
+    app.extensions["preview_clip_thread"] = clip_thread
 
     # ---------- helpers ----------
     @app.before_request
@@ -277,14 +326,16 @@ def create_app(config=None):
         if audio is None and "audio" not in parsed:
             # Pending upload parsed before previews existed.
             audio = find_package_audio(data)
+        clip = build_preview_clip(data, audio, parsed["length_sec"])
         bid = db.insert(
             "INSERT INTO beatmaps (owner_id, mapper_name, title, artist, genre, category,"
             " tags, description, bpm, length_sec, file_name, file_blob, file_size,"
             " file_hash, content_type, has_audio, audio_name, audio_mime, audio_size,"
-            " audio_checked, external_url, seed_key, hidden, downloads,"
+            " audio_checked, preview_blob, preview_size, preview_checked,"
+            " external_url, seed_key, hidden, downloads,"
             " created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
-            " NULL, NULL, 0, 0, ?, ?)",
+            " ?, ?, 1, NULL, NULL, 0, 0, ?, ?)",
             (owner_id, mapper_name, title, artist, genre, category, tags,
              description, parsed["bpm"], parsed["length_sec"], file_name,
              db.blob(data), len(data),
@@ -294,6 +345,8 @@ def create_app(config=None):
              audio["name"] if audio else None,
              audio["mime"] if audio else None,
              audio["size"] if audio else 0,
+             db.blob(clip) if clip else None,
+             len(clip) if clip else 0,
              now_iso(), now_iso()))
         for d in parsed["difficulties"]:
             db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
@@ -357,6 +410,7 @@ def create_app(config=None):
         (none of those columns are touched); bumps updated_at.
         """
         audio = parsed.get("audio")
+        clip = build_preview_clip(data, audio, parsed["length_sec"])
         genre = parsed["genre"][:60] or existing["genre"]
         tags = merge_tags(parsed["tags"], shared_tags) or existing["tags"]
         db.execute(
@@ -365,6 +419,7 @@ def create_app(config=None):
             " file_name = ?, file_blob = ?, file_size = ?, file_hash = ?,"
             " content_type = ?, has_audio = ?, audio_name = ?,"
             " audio_mime = ?, audio_size = ?, audio_checked = 1,"
+            " preview_blob = ?, preview_size = ?, preview_checked = 1,"
             " updated_at = ? WHERE id = ? AND owner_id = ?",
             (mapper_name, parsed["title"][:200] or "Untitled",
              parsed["artist"][:200], genre, category, tags,
@@ -375,6 +430,8 @@ def create_app(config=None):
              audio["name"] if audio else None,
              audio["mime"] if audio else None,
              audio["size"] if audio else 0,
+             db.blob(clip) if clip else None,
+             len(clip) if clip else 0,
              now_iso(), existing["id"], owner_id))
         db.execute("DELETE FROM difficulties WHERE beatmap_id = ?",
                    (existing["id"],))
@@ -530,8 +587,17 @@ def create_app(config=None):
         """
         bm = visible_or_404(db.query_one(
             "SELECT id, owner_id, hidden, has_audio, audio_name, audio_mime,"
-            " file_blob FROM beatmaps WHERE id = ?", (bid,)))
-        if not bm["has_audio"] or not bm["audio_name"] or not bm["file_blob"]:
+            " preview_blob, file_blob FROM beatmaps WHERE id = ?", (bid,)))
+        if not bm["has_audio"] or not bm["audio_name"]:
+            abort(404)
+        if bm["preview_blob"]:
+            # Pre-cut clip: no package fetch/extract, no seeking.
+            resp = blob_response(
+                bm["preview_blob"], bm["audio_mime"] or "audio/mpeg",
+                os.path.basename(bm["audio_name"]), False)
+            resp.headers["Cache-Control"] = "private, max-age=3600"
+            return resp
+        if not bm["file_blob"]:
             abort(404)
         audio = extract_package_audio(bm["file_blob"], bm["audio_name"])
         name, mime = bm["audio_name"], bm["audio_mime"]
@@ -886,10 +952,12 @@ def create_app(config=None):
                 flash(str(exc), "error")
                 return render_template("replace.html", bm=bm)
             audio = parsed.get("audio")
+            clip = build_preview_clip(data, audio, parsed["length_sec"])
             db.execute(
                 "UPDATE beatmaps SET file_name = ?, file_blob = ?, file_size = ?,"
                 " file_hash = ?, content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
                 " audio_name = ?, audio_mime = ?, audio_size = ?, audio_checked = 1,"
+                " preview_blob = ?, preview_size = ?, preview_checked = 1,"
                 " updated_at = ? WHERE id = ?",
                 (os.path.basename(file.filename), db.blob(data), len(data),
                  hashlib.sha256(data).hexdigest(),
@@ -899,6 +967,8 @@ def create_app(config=None):
                  audio["name"] if audio else None,
                  audio["mime"] if audio else None,
                  audio["size"] if audio else 0,
+                 db.blob(clip) if clip else None,
+                 len(clip) if clip else 0,
                  now_iso(), bid))
             db.execute("DELETE FROM difficulties WHERE beatmap_id = ?", (bid,))
             for d in parsed["difficulties"]:

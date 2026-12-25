@@ -1,33 +1,68 @@
-// Song previews: one shared <audio> element, so only one preview plays
-// at a time. Like osu!, a preview starts ~25% into the track (usually
-// the chorus) and stops after 30 seconds; short tracks play in full.
+// Song previews: one shared <audio> element, so only one preview
+// plays at a time. Most listings serve a pre-cut ~30s clip starting
+// ~25% into the track (data-clip), which plays immediately with no
+// seeking. Fallback (non-MP3 / clip not cut yet): stream the full
+// audio, seek to 25% BEFORE pressing play, stop after 30 seconds.
+//
+// Loading state matters: on the free tier a cold preview can take
+// seconds to arrive. The button must say "Loading…" (not "Pause")
+// until sound actually starts, or a second click pauses the pending
+// load and the preview never plays.
 (function () {
   var buttons = document.querySelectorAll(".preview-btn[data-preview]");
   if (!buttons.length) return;
   var audio = new Audio();
   audio.preload = "metadata";
   var current = null;      // button owning the loaded preview
+  var state = "idle";      // idle | loading | playing | paused
   var startAt = 0, stopAt = Infinity, loadToken = 0;
 
-  function render(btn, playing) {
+  function render(btn, label, playing) {
     btn.classList.toggle("playing", playing);
+    btn.classList.toggle("loading", label === "Loading…");
     btn.setAttribute("aria-pressed", playing ? "true" : "false");
     btn.setAttribute("aria-label",
-      (playing ? "Pause" : "Play") + " preview of " + (btn.dataset.title || "this beatmap"));
-    btn.querySelector(".preview-icon").textContent = playing ? "⏸" : "▶";
-    btn.querySelector(".preview-label").textContent = playing ? "Pause" : "Preview";
+      (playing ? "Pause" : "Play") + " preview of " +
+      (btn.dataset.title || "this beatmap"));
+    btn.querySelector(".preview-icon").textContent =
+      playing ? "⏸" : label === "Loading…" ? "⏳" : "▶";
+    btn.querySelector(".preview-label").textContent = label;
   }
   function reset(btn) {
-    render(btn, false);
+    render(btn, "Preview", false);
     btn.querySelector(".preview-progress span").style.width = "0";
   }
   function stopCurrent() {
     loadToken++;
     audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
     if (current) reset(current);
     current = null;
+    state = "idle";
+  }
+  function fail(btn, token) {
+    if (token !== loadToken) return;
+    stopCurrent();
+    render(btn, "Preview failed", false);
+    setTimeout(function () {
+      if (current !== btn) reset(btn);
+    }, 2500);
+  }
+  function tryPlay(btn, token) {
+    var p = audio.play();
+    if (p && p.catch) p.catch(function (err) {
+      // AbortError = interrupted by pause()/new load; not a failure.
+      if (err && err.name === "AbortError") return;
+      fail(btn, token);
+    });
   }
 
+  audio.addEventListener("playing", function () {
+    if (!current) return;
+    state = "playing";
+    render(current, "Pause", true);
+  });
   audio.addEventListener("timeupdate", function () {
     if (!current) return;
     if (audio.currentTime >= stopAt) { stopCurrent(); return; }
@@ -36,38 +71,64 @@
     current.querySelector(".preview-progress span").style.width = pct + "%";
   });
   audio.addEventListener("ended", stopCurrent);
-  audio.addEventListener("error", stopCurrent);
+  audio.addEventListener("error", function () {
+    if (current && state === "loading") fail(current, loadToken);
+  });
   window.addEventListener("pagehide", function () { audio.pause(); });
 
   buttons.forEach(function (btn) {
     btn.addEventListener("click", function () {
-      if (current === btn && !audio.paused) {          // pause
+      if (current === btn && state === "playing") {   // pause
         audio.pause();
-        render(btn, false);
+        state = "paused";
+        render(btn, "Preview", false);
         return;
       }
-      if (current === btn && audio.src) {              // resume
-        audio.play();
-        render(btn, true);
+      if (current === btn && state === "paused") {    // resume
+        state = "loading";
+        render(btn, "Loading…", false);
+        tryPlay(btn, loadToken);
+        return;
+      }
+      if (current === btn && state === "loading") {   // cancel load
+        stopCurrent();
         return;
       }
       stopCurrent();                                   // start fresh
       current = btn;
+      state = "loading";
       var token = ++loadToken;
       startAt = 0; stopAt = Infinity;
+      render(btn, "Loading…", false);
       audio.src = btn.dataset.preview;
-      render(btn, true);
-      audio.addEventListener("loadedmetadata", function seek() {
-        audio.removeEventListener("loadedmetadata", seek);
+      if (btn.dataset.clip) {
+        // Pre-cut clip: just play it.
+        tryPlay(btn, token);
+        return;
+      }
+      // Full-audio fallback: seek first, play after the seek lands.
+      var seeked = false;
+      function playAfterSeek() {
+        if (seeked || token !== loadToken) return;
+        seeked = true;
+        tryPlay(btn, token);
+      }
+      audio.addEventListener("loadedmetadata", function onMeta() {
+        audio.removeEventListener("loadedmetadata", onMeta);
         if (token !== loadToken) return;
         if (isFinite(audio.duration) && audio.duration > 35) {
           startAt = audio.duration * 0.25;
           stopAt = Math.min(audio.duration, startAt + 30);
+          audio.addEventListener("seeked", function onSeek() {
+            audio.removeEventListener("seeked", onSeek);
+            playAfterSeek();
+          });
           audio.currentTime = startAt;
+          setTimeout(playAfterSeek, 2000);  // seek event may not fire
+        } else {
+          playAfterSeek();
         }
       });
-      var p = audio.play();
-      if (p && p.catch) p.catch(function () { if (token === loadToken) stopCurrent(); });
     });
   });
 })();
