@@ -56,17 +56,44 @@ class UploadError(ValueError):
 
 
 def _rating(notes):
-    """Same estimate the game uses: notes/sec weighted by chords/holds.
-    notes: list of (time_ms, end_ms_or_None)."""
+    """STANDARDIZED difficulty formula, identical to the game's
+    logic.js difficulty(). Keep in sync; fixture tests on both sides
+    assert the same outputs.
+        rating = 0.90*avgNPS + 0.20*peak10sNPS + 1.00*chordRatio
+               + 0.30*holdRatio + 0.60*fastRatio + 1.50*jackRatio
+    Span is first-to-last note on both sides. notes: list of
+    (time_ms, end_ms_or_None, lane_or_None)."""
     if not notes:
         return 0.0
     notes = sorted(notes, key=lambda n: n[0])
     span = max(1000, notes[-1][0] - notes[0][0])
     nps = len(notes) / (span / 1000)
-    counts = Counter(t for t, _ in notes)
+    peak = 0
+    j = 0
+    for i, n in enumerate(notes):
+        while n[0] - notes[j][0] >= 10000:
+            j += 1
+        peak = max(peak, i - j + 1)
+    peak_nps = peak / 10
+    counts = Counter(n[0] for n in notes)
     chord_notes = sum(c - 1 for c in counts.values() if c > 1)
-    holds = sum(1 for _, e in notes if e)
-    rating = nps * 1.15 + (chord_notes / len(notes)) * 2.2 + (holds / len(notes)) * 0.8
+    holds = sum(1 for n in notes if len(n) > 1 and n[1])
+    jacks = 0
+    last_in_lane = {}
+    for n in notes:
+        lane = n[2] if len(n) > 2 else None
+        if lane is None:
+            continue
+        if lane in last_in_lane and n[0] - last_in_lane[lane] < 200:
+            jacks += 1
+        last_in_lane[lane] = n[0]
+    hit_times = sorted(counts)
+    fast = sum(1 for a, b in zip(hit_times, hit_times[1:]) if b - a <= 160)
+    rating = (nps * 0.90 + peak_nps * 0.20
+              + (chord_notes / len(notes)) * 1.00
+              + (holds / len(notes)) * 0.30
+              + (fast / max(1, len(hit_times) - 1)) * 0.60
+              + (jacks / len(notes)) * 1.50)
     return round(max(0.0, min(12.0, rating)), 2)
 
 
@@ -89,7 +116,7 @@ def parse_biasbeat(text):
     notes = []
     for n in chart.get("notes") or []:
         if isinstance(n, dict) and isinstance(n.get("time"), (int, float)):
-            notes.append((n["time"], n.get("endTime")))
+            notes.append((n["time"], n.get("endTime"), n.get("lane")))
     keys = chart.get("keys") if chart.get("keys") in (4, 7) else 4
     length = int((chart.get("durationMs") or (notes[-1][0] if notes else 0)) / 1000)
     return {
@@ -136,13 +163,19 @@ def parse_osu(text):
                         end = int(float(parts[5].split(":")[0]))
                     except ValueError:
                         end = None
-                notes.append((t, end))
+                try:
+                    x = float(parts[0])
+                except ValueError:
+                    x = 0
+                notes.append((t, end, x))
     try:
         keys = int(float(meta.get("CircleSize", 4)))
     except ValueError:
         keys = 4
     if keys not in (4, 7):
         keys = 7 if keys > 4 else 4
+    notes = [(t, e, min(keys - 1, max(0, int(x * keys / 512))))
+             for t, e, x in notes]
     length = int((notes[-1][0] if notes else 0) / 1000)
     return {
         "title": _clean(meta.get("Title")), "artist": _clean(meta.get("Artist")),
@@ -176,9 +209,14 @@ def parse_qua(text):
             if stripped.startswith("- StartTime:") or stripped.startswith("StartTime:"):
                 try:
                     pending_time = int(float(stripped.split(":", 1)[1]))
-                    notes.append([pending_time, None])
+                    notes.append([pending_time, None, None])
                 except ValueError:
                     pending_time = None
+            elif stripped.startswith("Lane:") and notes:
+                try:
+                    notes[-1][2] = int(float(stripped.split(":", 1)[1])) - 1
+                except ValueError:
+                    pass
             elif stripped.startswith("EndTime:") and notes:
                 try:
                     notes[-1][1] = int(float(stripped.split(":", 1)[1]))
@@ -186,7 +224,7 @@ def parse_qua(text):
                     pass
     mode = meta.get("Mode", "")
     keys = 7 if "7" in mode else 4
-    note_tuples = [(t, e) for t, e in notes]
+    note_tuples = [(t, e, lane) for t, e, lane in notes]
     length = int((note_tuples[-1][0] if note_tuples else 0) / 1000)
     return {
         "title": _clean(meta.get("Title")), "artist": _clean(meta.get("Artist")),

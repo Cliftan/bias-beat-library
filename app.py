@@ -318,10 +318,53 @@ def backfill_covers(db):
     return len(ids)
 
 
+def backfill_ratings_once(db):
+    """One-time recompute of stored star ratings with the standardized
+    formula (parsing._rating, identical to the game). Marker-gated so
+    it runs once; new uploads already use the new formula. One package
+    blob at a time, difficulties matched by name+keys."""
+    db.execute("CREATE TABLE IF NOT EXISTS app_meta"
+               " (key TEXT PRIMARY KEY, value TEXT)")
+    done = db.query_one("SELECT value FROM app_meta WHERE key = ?",
+                        ("rating_standardized_2026_12_24",))
+    if done:
+        return 0
+    ids = [r["id"] for r in db.query(
+        "SELECT id FROM beatmaps WHERE file_blob IS NOT NULL")]
+    updated = 0
+    for bid in ids:
+        row = db.query_one(
+            "SELECT file_blob, file_name FROM beatmaps WHERE id = ?",
+            (bid,))
+        if not row or not row["file_blob"]:
+            continue
+        try:
+            parsed = parse_upload(row["file_name"] or "map.biasbeatset",
+                                  bytes(row["file_blob"]))
+        except Exception:
+            continue
+        del row
+        for d in parsed.get("difficulties") or []:
+            db.execute(
+                "UPDATE difficulties SET star_rating = ?"
+                " WHERE beatmap_id = ? AND name = ? AND keys = ?",
+                (d["star_rating"], bid, d["name"], d["keys"]))
+            updated += 1
+    db.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)"
+               " ON CONFLICT (key) DO NOTHING",
+               ("rating_standardized_2026_12_24",
+                datetime.now(timezone.utc).isoformat()))
+    return updated
+
+
 def backfill_media(db):
     """Boot backfills that inspect package blobs, run sequentially in
     one background thread so two of them never hold large packages
     (plus a decoded image) in memory at the same time."""
+    try:
+        backfill_ratings_once(db)
+    except Exception:
+        pass  # never let rating recompute block preview/cover backfills
     backfill_preview_clips(db)
     backfill_covers(db)
 

@@ -1681,3 +1681,42 @@ def test_site_icon_assets_and_links(client):
     assert 'rel="manifest"' in html
     assert 'class="logo-icon"' in html
     assert 'property="og:image"' in html and "icons/icon-512.png" in html
+
+
+def test_rating_fixture_matches_game_formula():
+    """Same fixture + expected value as game logic.test.js standardized
+    difficulty test — game and library ratings must be identical."""
+    from parsing import _rating
+    notes = []
+    for i in range(200):
+        t = 1000 + i * 250
+        notes.append((t, t + 400 if i % 5 == 0 else None, i % 4))
+        if i % 10 == 0:
+            notes.append((t, None, (i + 1) % 4))
+    assert _rating(notes) == 5.01
+    sparse = [(i * 1000, None, i % 4) for i in range(60)]
+    assert _rating(sparse) == 1.12
+
+
+def test_rating_backfill_once(client, app):
+    from app import backfill_ratings_once
+    register(client)
+    bid = upload_and_publish(client, make_biasbeatset(), "rated.biasbeatset")
+    db = app.extensions["db"]
+    good = db.query_one(
+        "SELECT star_rating FROM difficulties WHERE beatmap_id = ?"
+        " AND name = 'Debut'", (bid,))["star_rating"]
+    # Simulate a legacy stored rating + no marker, then backfill.
+    db.execute("UPDATE difficulties SET star_rating = 9.99"
+               " WHERE beatmap_id = ?", (bid,))
+    db.execute("DELETE FROM app_meta"
+               " WHERE key = 'rating_standardized_2026_12_24'")
+    assert backfill_ratings_once(db) >= 2
+    row = db.query_one(
+        "SELECT star_rating FROM difficulties WHERE beatmap_id = ?"
+        " AND name = 'Debut'", (bid,))
+    assert row["star_rating"] == good
+    # Marker-gated: second run is a no-op.
+    db.execute("UPDATE difficulties SET star_rating = 9.99"
+               " WHERE beatmap_id = ?", (bid,))
+    assert backfill_ratings_once(db) == 0
