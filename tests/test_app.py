@@ -1582,3 +1582,33 @@ def test_process_cover_image_units():
     assert build_package_cover(make_biasbeatset()) is None
     cover = build_package_cover(make_biasbeatset(background=make_image()))
     assert cover["name"] == "background.jpg" and cover["size"] > 0
+
+
+def test_site_icon_assets_and_links(client):
+    # Favicon / touch / manifest icons serve with correct mime types.
+    cases = [
+        ("/static/icons/icon.svg", "image/svg+xml"),
+        ("/static/icons/favicon-16.png", "image/png"),
+        ("/static/icons/favicon-32.png", "image/png"),
+        ("/static/icons/apple-touch-icon.png", "image/png"),
+        ("/static/icons/icon-192.png", "image/png"),
+        ("/static/icons/icon-512.png", "image/png"),
+    ]
+    for path, mime in cases:
+        resp = client.get(path)
+        assert resp.status_code == 200, path
+        assert resp.mimetype == mime, path
+        assert len(resp.data) > 100, path
+    resp = client.get("/static/site.webmanifest")
+    assert resp.status_code == 200
+    manifest = json.loads(resp.data)
+    assert manifest["name"] == "Bias Beat Library"
+    assert manifest["theme_color"] == "#0d0a1a"
+    assert {i["sizes"] for i in manifest["icons"]} == {"192x192", "512x512"}
+    # Base template links favicons/manifest and shows the nav icon.
+    html = client.get("/").get_data(as_text=True)
+    assert 'rel="icon"' in html and "icons/icon.svg" in html
+    assert 'rel="apple-touch-icon"' in html
+    assert 'rel="manifest"' in html
+    assert 'class="logo-icon"' in html
+    assert 'property="og:image"' in html and "icons/icon-512.png" in html

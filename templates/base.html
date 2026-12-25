@@ -5,11 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Bias Beat Beatmap Library{% endblock %}</title>
 <meta name="description" content="Browse, download and share beatmaps for Bias Beat, the K-pop rhythm game.">
+<meta name="theme-color" content="#0d0a1a">
+<meta property="og:site_name" content="Bias Beat Library">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Bias Beat Beatmap Library">
+<meta property="og:description" content="Browse, download and share beatmaps for Bias Beat, the K-pop rhythm game.">
+<meta property="og:image" content="{{ url_for('static', filename='icons/icon-512.png', _external=True) }}">
+<link rel="icon" href="{{ url_for('static', filename='icons/icon.svg') }}" type="image/svg+xml">
+<link rel="icon" href="{{ url_for('static', filename='icons/favicon-32.png') }}" sizes="32x32" type="image/png">
+<link rel="icon" href="{{ url_for('static', filename='icons/favicon-16.png') }}" sizes="16x16" type="image/png">
+<link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/apple-touch-icon.png') }}">
+<link rel="manifest" href="{{ url_for('static', filename='site.webmanifest') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
 <header class="nav">
-  <a class="logo" href="{{ url_for('index') }}">💜 Bias&nbsp;Beat <span>Library</span></a>
+  <a class="logo" href="{{ url_for('index') }}"><img class="logo-icon" src="{{ url_for('static', filename='icons/icon.svg') }}" alt="" width="34" height="34">Bias&nbsp;Beat&nbsp;<span>Library</span></a>
   <nav>
     <a href="{{ url_for('index') }}">Beatmaps</a>
     <a href="{{ release_url }}" rel="noopener">Download Game</a>

@@ -12,7 +12,9 @@ main{max-width:1180px;margin:0 auto;padding:1rem 1.25rem 3rem}
 .nav{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;justify-content:space-between;
   padding:.8rem 1.25rem;border-bottom:1px solid var(--border);background:rgba(13,10,26,.85);
   position:sticky;top:0;backdrop-filter:blur(8px);z-index:10}
-.logo{font-size:1.3rem;font-weight:800;color:var(--text)} .logo span{color:var(--accent)}
+.logo{display:inline-flex;align-items:center;gap:.55rem;font-size:1.3rem;font-weight:800;color:var(--text)}
+.logo:hover{text-decoration:none} .logo span{color:var(--accent)}
+.logo-icon{width:34px;height:34px;border-radius:9px;flex:none}
 .nav nav{display:flex;flex-wrap:wrap;gap:1rem;align-items:center}
 .nav nav a{color:var(--text)}
 .btn{display:inline-block;background:linear-gradient(90deg,var(--accent),var(--accent2));

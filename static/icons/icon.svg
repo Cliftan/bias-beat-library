@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Bias Beat">
+  <rect width="512" height="512" fill="#1e173e"/>
+  <circle cx="256" cy="256" r="220" fill="#34276b"/>
+  <rect x="62" y="106" width="57" height="300" rx="28.5" fill="#ff4fa3"/>
+  <rect x="142" y="161" width="57" height="190" rx="28.5" fill="#ff7ab6"/>
+  <rect x="222" y="196" width="57" height="120" rx="28.5" fill="#ffd166"/>
+  <rect x="302" y="141" width="57" height="230" rx="28.5" fill="#7c5cff"/>
+  <rect x="382" y="96" width="57" height="320" rx="28.5" fill="#38b6ff"/>
+</svg>
