@@ -12,6 +12,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.request
 import zipfile
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -26,7 +27,7 @@ from db import DB
 from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
                      extract_package_audio, find_package_audio,
                      make_preview_clip, parse_upload)
-from seed import RELEASE_URL, seed_catalog
+from seed import seed_catalog
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
 DIFFICULTY_FILTERS = ["Trainee", "Debut", "Comeback", "Encore"]
@@ -54,6 +55,58 @@ BEATMAP_COLUMNS = (
     "external_url",
     "seed_key", "hidden", "downloads", "created_at", "updated_at",
 )
+
+
+# ---------- latest game download ----------
+# The Download Game button must always land on the newest release
+# without manual link updates: /download-game asks the GitHub API for
+# the latest release's installer asset and redirects to it. Cached in
+# memory (unauthenticated GitHub API allows 60 req/hour/IP, and the
+# button is clicked far less often than the cache lifetime). Any
+# failure falls back to the releases/latest page, which GitHub itself
+# resolves to the newest release — the button never breaks.
+GITHUB_LATEST_RELEASE_API = (
+    "https://api.github.com/repos/Cliftan/bias-beat/releases/latest")
+RELEASES_LATEST_URL = "https://github.com/Cliftan/bias-beat/releases/latest"
+_INSTALLER_RE = re.compile(r"^BiasBeat-Setup-.+\.exe$")
+_release_cache = {"url": None, "expires": 0.0}
+_release_cache_lock = threading.Lock()
+
+
+def _fetch_latest_installer_url():
+    """Installer download URL from the GitHub API, or None."""
+    req = urllib.request.Request(GITHUB_LATEST_RELEASE_API, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "bias-beat-library",
+    })
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    for asset in payload.get("assets") or []:
+        name = asset.get("name") or ""
+        url = asset.get("browser_download_url") or ""
+        if _INSTALLER_RE.match(name) and url.startswith(
+                "https://github.com/Cliftan/bias-beat/releases/download/"):
+            return url
+    return None
+
+
+def latest_game_download_url():
+    now = time.time()
+    with _release_cache_lock:
+        if _release_cache["url"] and now < _release_cache["expires"]:
+            return _release_cache["url"]
+    try:
+        url = _fetch_latest_installer_url()
+    except Exception:
+        url = None
+    if url:
+        ttl = 3600  # newest installer: refresh hourly
+    else:
+        url = RELEASES_LATEST_URL
+        ttl = 300  # failure fallback: retry the API in 5 minutes
+    with _release_cache_lock:
+        _release_cache.update(url=url, expires=now + ttl)
+    return url
 
 
 def beatmap_columns(alias="b"):
@@ -242,7 +295,8 @@ def create_app(config=None):
     @app.context_processor
     def inject():
         return {"current_user": g.get("user"), "csrf_token": session.get("csrf", ""),
-                "release_url": RELEASE_URL, "fmt_length": fmt_length,
+                "release_url": url_for("download_game"),
+                "fmt_length": fmt_length,
                 "cover_hue": cover_hue, "categories": CATEGORIES,
                 "max_bulk_files": MAX_BULK_FILES,
                 "max_bulk_mb": MAX_BULK_BYTES // (1024 * 1024)}
@@ -1096,6 +1150,11 @@ def create_app(config=None):
     @app.route("/terms")
     def terms():
         return render_template("terms.html")
+
+    @app.route("/download-game")
+    def download_game():
+        """Redirect to the newest Bias Beat installer on GitHub."""
+        return redirect(latest_game_download_url(), code=302)
 
     @app.route("/healthz")
     def healthz():

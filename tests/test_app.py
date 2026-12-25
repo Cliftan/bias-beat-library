@@ -1184,3 +1184,98 @@ def test_preview_range_request(client):
     bad = client.get(f"/beatmaps/{bid}/preview",
                      headers={"Range": "bytes=999999999-"})
     assert bad.status_code == 416
+
+
+# ---------- /download-game: always the newest GitHub release ----------
+
+def _clear_release_cache(app_module):
+    app_module._release_cache.update(url=None, expires=0.0)
+
+
+def test_download_game_redirects_to_latest_installer(client, monkeypatch):
+    import app as app_module
+    _clear_release_cache(app_module)
+    installer = ("https://github.com/Cliftan/bias-beat/releases/download/"
+                 "v9.9.9/BiasBeat-Setup-9.9.9.exe")
+    calls = []
+
+    def fake_fetch():
+        calls.append(1)
+        return installer
+
+    monkeypatch.setattr(app_module, "_fetch_latest_installer_url", fake_fetch)
+    resp = client.get("/download-game")
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == installer
+    # Second click within the cache hour does not re-hit the GitHub API.
+    resp = client.get("/download-game")
+    assert resp.headers["Location"] == installer
+    assert len(calls) == 1
+
+
+def test_download_game_falls_back_when_api_fails(client, monkeypatch):
+    import app as app_module
+    _clear_release_cache(app_module)
+
+    def boom():
+        raise OSError("network down")
+
+    monkeypatch.setattr(app_module, "_fetch_latest_installer_url", boom)
+    resp = client.get("/download-game")
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == (
+        "https://github.com/Cliftan/bias-beat/releases/latest")
+
+
+def test_download_game_falls_back_when_no_installer_asset(client, monkeypatch):
+    import app as app_module
+    _clear_release_cache(app_module)
+    monkeypatch.setattr(app_module, "_fetch_latest_installer_url",
+                        lambda: None)
+    resp = client.get("/download-game")
+    assert resp.status_code == 302
+    assert resp.headers["Location"].endswith("/releases/latest")
+
+
+def test_fetch_latest_installer_picks_setup_exe(monkeypatch):
+    import app as app_module
+
+    payload = {"assets": [
+        {"name": "latest.yml",
+         "browser_download_url": "https://github.com/Cliftan/bias-beat/"
+                                 "releases/download/v1.4.3/latest.yml"},
+        {"name": "BiasBeat-Setup-1.4.3.exe.blockmap",
+         "browser_download_url": "https://github.com/Cliftan/bias-beat/"
+                                 "releases/download/v1.4.3/"
+                                 "BiasBeat-Setup-1.4.3.exe.blockmap"},
+        {"name": "BiasBeat-Setup-1.4.3.exe",
+         "browser_download_url": "https://github.com/Cliftan/bias-beat/"
+                                 "releases/download/v1.4.3/"
+                                 "BiasBeat-Setup-1.4.3.exe"},
+        {"name": "BiasBeat-Windows-x64.zip",
+         "browser_download_url": "https://github.com/Cliftan/bias-beat/"
+                                 "releases/download/v1.4.3/"
+                                 "BiasBeat-Windows-x64.zip"},
+    ]}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps(payload).encode()
+
+    monkeypatch.setattr(app_module.urllib.request, "urlopen",
+                        lambda req, timeout=None: FakeResp())
+    assert app_module._fetch_latest_installer_url() == (
+        "https://github.com/Cliftan/bias-beat/releases/download/v1.4.3/"
+        "BiasBeat-Setup-1.4.3.exe")
+
+
+def test_download_game_button_href(client):
+    html = client.get("/").get_data(as_text=True)
+    assert 'href="/download-game"' in html
+    assert "releases/tag/v1.1.0" not in html

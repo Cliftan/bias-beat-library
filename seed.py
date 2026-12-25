@@ -26,7 +26,10 @@ from datetime import datetime, timezone
 
 from parsing import build_biasbeatset, parse_biasbeat
 
-RELEASE_URL = "https://github.com/Cliftan/bias-beat/releases/tag/v1.1.0"
+# Always-latest release page; the Download Game button itself goes
+# through /download-game, which redirects straight to the newest
+# installer asset (see app.latest_game_download_url).
+RELEASE_URL = "https://github.com/Cliftan/bias-beat/releases/latest"
 CHARTS_DIR = os.path.join(os.path.dirname(__file__), "seed_data", "charts")
 
 # Seed keys of the removed in-game listings (3 tutorials + 5 originals).

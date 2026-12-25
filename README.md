@@ -4,7 +4,9 @@ The osu!-style beatmap library website for [Bias Beat](https://github.com/Clifta
 Clifton's K-pop rhythm game. Browse and search beatmaps, download them straight into the
 game, create an account, and upload your own charts.
 
-**Game:** https://github.com/Cliftan/bias-beat/releases/tag/v1.1.0
+**Game:** https://github.com/Cliftan/bias-beat/releases/latest (the site's
+Download Game button redirects via `/download-game` to the newest installer
+asset on GitHub, resolved through the GitHub API and cached for an hour)
 
 ## Features
 
