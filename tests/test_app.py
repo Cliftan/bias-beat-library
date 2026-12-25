@@ -1265,11 +1265,116 @@ def test_fetch_latest_installer_picks_setup_exe(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def read(self):
+        def read(self, *args):
             return json.dumps(payload).encode()
 
     monkeypatch.setattr(app_module.urllib.request, "urlopen",
                         lambda req, timeout=None: FakeResp())
+    assert app_module._fetch_latest_installer_url() == (
+        "https://github.com/Cliftan/bias-beat/releases/download/v1.4.3/"
+        "BiasBeat-Setup-1.4.3.exe")
+
+
+# Real latest.yml shape from the v1.4.3 release (electron-builder).
+LATEST_YML_SAMPLE = """version: 1.4.3
+files:
+  - url: BiasBeat-Setup-1.4.3.exe
+    sha512: 4Ppy9asmcYnazFQrI74Q0leZW4i6v11Hc69NkOLPZiWSY+DPgRmevBvnrCg+rfYZ6BleK2xHmfR5+GxjoF2dOQ==
+    size: 87757591
+path: BiasBeat-Setup-1.4.3.exe
+sha512: 4Ppy9asmcYnazFQrI74Q0leZW4i6v11Hc69NkOLPZiWSY+DPgRmevBvnrCg+rfYZ6BleK2xHmfR5+GxjoF2dOQ==
+releaseDate: '2026-12-25T02:45:36.104Z'
+"""
+
+
+def test_installer_url_from_latest_yml():
+    import app as app_module
+    assert app_module._installer_url_from_latest_yml(
+        LATEST_YML_SAMPLE) == (
+        "https://github.com/Cliftan/bias-beat/releases/download/v1.4.3/"
+        "BiasBeat-Setup-1.4.3.exe")
+
+
+def test_installer_url_from_latest_yml_rejects_malformed():
+    import app as app_module
+    parse = app_module._installer_url_from_latest_yml
+    assert parse("") is None
+    assert parse("version: 1.4.3\n") is None  # no path
+    assert parse("path: BiasBeat-Setup-1.4.3.exe\n") is None  # no version
+    # Version/path disagreement.
+    assert parse("version: 1.4.3\npath: BiasBeat-Setup-9.9.9.exe\n") is None
+    # Non-installer path, traversal, and absolute-URL injection attempts.
+    assert parse("version: 1.4.3\npath: latest.yml\n") is None
+    assert parse(
+        "version: 1.4.3\npath: ../BiasBeat-Setup-1.4.3.exe\n") is None
+    assert parse(
+        "version: ../../evil\npath: BiasBeat-Setup-../../evil.exe\n"
+    ) is None
+    assert parse(
+        "version: 1.4.3\n"
+        "path: https://evil.example/BiasBeat-Setup-1.4.3.exe\n") is None
+    assert parse("version: not-a-version\n"
+                 "path: BiasBeat-Setup-not-a-version.exe\n") is None
+
+
+def test_fetch_latest_installer_prefers_latest_yml(monkeypatch):
+    import app as app_module
+    requested = []
+
+    class FakeResp:
+        def __init__(self, body):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, *args):
+            return self._body
+
+    def fake_urlopen(req, timeout=None):
+        requested.append(req.full_url)
+        if req.full_url.endswith("/latest.yml"):
+            return FakeResp(LATEST_YML_SAMPLE.encode())
+        raise AssertionError("API must not be hit when latest.yml works")
+
+    monkeypatch.setattr(app_module.urllib.request, "urlopen", fake_urlopen)
+    assert app_module._fetch_latest_installer_url() == (
+        "https://github.com/Cliftan/bias-beat/releases/download/v1.4.3/"
+        "BiasBeat-Setup-1.4.3.exe")
+    assert requested == [app_module.GITHUB_LATEST_YML_URL]
+
+
+def test_fetch_latest_installer_falls_back_to_api(monkeypatch):
+    import app as app_module
+    payload = {"assets": [
+        {"name": "BiasBeat-Setup-1.4.3.exe",
+         "browser_download_url": "https://github.com/Cliftan/bias-beat/"
+                                 "releases/download/v1.4.3/"
+                                 "BiasBeat-Setup-1.4.3.exe"},
+    ]}
+
+    class FakeResp:
+        def __init__(self, body):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, *args):
+            return self._body
+
+    def fake_urlopen(req, timeout=None):
+        if req.full_url.endswith("/latest.yml"):
+            return FakeResp(b"garbage, not a manifest")
+        return FakeResp(json.dumps(payload).encode())
+
+    monkeypatch.setattr(app_module.urllib.request, "urlopen", fake_urlopen)
     assert app_module._fetch_latest_installer_url() == (
         "https://github.com/Cliftan/bias-beat/releases/download/v1.4.3/"
         "BiasBeat-Setup-1.4.3.exe")

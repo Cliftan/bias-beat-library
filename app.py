@@ -59,22 +59,68 @@ BEATMAP_COLUMNS = (
 
 # ---------- latest game download ----------
 # The Download Game button must always land on the newest release
-# without manual link updates: /download-game asks the GitHub API for
-# the latest release's installer asset and redirects to it. Cached in
-# memory (unauthenticated GitHub API allows 60 req/hour/IP, and the
-# button is clicked far less often than the cache lifetime). Any
-# failure falls back to the releases/latest page, which GitHub itself
-# resolves to the newest release — the button never breaks.
+# without manual link updates: /download-game resolves the newest
+# installer and redirects to it. Primary source is the electron-updater
+# manifest (latest.yml) attached to every release, fetched via
+# releases/latest/download/latest.yml — a plain release-asset download
+# with no API quota. (The unauthenticated GitHub API allows only
+# 60 req/hour per IP, which a shared hosting egress IP can exhaust;
+# it is kept only as a secondary source.) Results are cached in
+# memory. Any failure falls back to the releases/latest page, which
+# GitHub itself resolves to the newest release — the button never
+# breaks. Version and filename from the manifest are validated
+# strictly and the redirect URL is constructed locally, so a malformed
+# or hostile manifest cannot turn this into an open redirect.
+GITHUB_LATEST_YML_URL = (
+    "https://github.com/Cliftan/bias-beat/releases/latest/download/"
+    "latest.yml")
 GITHUB_LATEST_RELEASE_API = (
     "https://api.github.com/repos/Cliftan/bias-beat/releases/latest")
 RELEASES_LATEST_URL = "https://github.com/Cliftan/bias-beat/releases/latest"
-_INSTALLER_RE = re.compile(r"^BiasBeat-Setup-.+\.exe$")
+_RELEASE_DOWNLOAD_PREFIX = (
+    "https://github.com/Cliftan/bias-beat/releases/download/")
+_INSTALLER_RE = re.compile(r"^BiasBeat-Setup-[0-9A-Za-z.+\-]+\.exe$")
+_VERSION_RE = re.compile(
+    r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?(?:\+[0-9A-Za-z.\-]+)?$")
 _release_cache = {"url": None, "expires": 0.0}
 _release_cache_lock = threading.Lock()
 
 
-def _fetch_latest_installer_url():
-    """Installer download URL from the GitHub API, or None."""
+def _installer_url_from_latest_yml(text):
+    """Installer URL from a latest.yml manifest body, or None.
+
+    Parses only the top-level `version:` and `path:` lines and
+    requires them to agree (BiasBeat-Setup-<version>.exe).
+    """
+    version = None
+    path = None
+    for line in text.splitlines():
+        if line.startswith("version:"):
+            version = line.split(":", 1)[1].strip().strip("'\"")
+        elif line.startswith("path:"):
+            path = line.split(":", 1)[1].strip().strip("'\"")
+    if not version or not path:
+        return None
+    if not _VERSION_RE.match(version):
+        return None
+    if path != f"BiasBeat-Setup-{version}.exe":
+        return None
+    if not _INSTALLER_RE.match(path):
+        return None
+    return f"{_RELEASE_DOWNLOAD_PREFIX}v{version}/{path}"
+
+
+def _fetch_installer_url_via_latest_yml():
+    req = urllib.request.Request(GITHUB_LATEST_YML_URL, headers={
+        "User-Agent": "bias-beat-library",
+    })
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        # Manifest is ~350 bytes; cap the read defensively.
+        body = resp.read(65536)
+    return _installer_url_from_latest_yml(body.decode("utf-8", "replace"))
+
+
+def _fetch_installer_url_via_api():
     req = urllib.request.Request(GITHUB_LATEST_RELEASE_API, headers={
         "Accept": "application/vnd.github+json",
         "User-Agent": "bias-beat-library",
@@ -85,7 +131,20 @@ def _fetch_latest_installer_url():
         name = asset.get("name") or ""
         url = asset.get("browser_download_url") or ""
         if _INSTALLER_RE.match(name) and url.startswith(
-                "https://github.com/Cliftan/bias-beat/releases/download/"):
+                _RELEASE_DOWNLOAD_PREFIX):
+            return url
+    return None
+
+
+def _fetch_latest_installer_url():
+    """Newest installer URL: latest.yml first, API second, else None."""
+    for fetch in (_fetch_installer_url_via_latest_yml,
+                  _fetch_installer_url_via_api):
+        try:
+            url = fetch()
+        except Exception:
+            url = None
+        if url:
             return url
     return None
 
@@ -103,7 +162,7 @@ def latest_game_download_url():
         ttl = 3600  # newest installer: refresh hourly
     else:
         url = RELEASES_LATEST_URL
-        ttl = 300  # failure fallback: retry the API in 5 minutes
+        ttl = 300  # failure fallback: retry resolution in 5 minutes
     with _release_cache_lock:
         _release_cache.update(url=url, expires=now + ttl)
     return url

@@ -6,7 +6,8 @@ game, create an account, and upload your own charts.
 
 **Game:** https://github.com/Cliftan/bias-beat/releases/latest (the site's
 Download Game button redirects via `/download-game` to the newest installer
-asset on GitHub, resolved through the GitHub API and cached for an hour)
+asset on GitHub, resolved from the release's latest.yml manifest, GitHub API as
+fallback, cached for an hour)
 
 ## Features
 
