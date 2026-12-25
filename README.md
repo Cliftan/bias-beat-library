@@ -4,10 +4,15 @@ The osu!-style beatmap library website for [Bias Beat](https://github.com/Clifta
 Clifton's K-pop rhythm game. Browse and search beatmaps, download them straight into the
 game, create an account, and upload your own charts.
 
-**Game:** https://github.com/Cliftan/bias-beat/releases/latest (the site's
-Download Game button redirects via `/download-game` to the newest installer
-asset on GitHub, resolved from the release's latest.yml manifest, GitHub API as
-fallback, cached for an hour)
+**Live site:** https://bias-beat-library.onrender.com (Render free tier — the
+first request after idle can take ~30–60 s while the service wakes up)
+
+**Game:** https://github.com/Cliftan/bias-beat — download the newest release at
+https://github.com/Cliftan/bias-beat/releases/latest (the site's Download Game
+button redirects via `/download-game` straight to the newest installer asset on
+GitHub, resolved from the release's latest.yml manifest, GitHub API as
+fallback, cached for an hour — so it always tracks the latest release with no
+manual link updates)
 
 ## Features
 
@@ -35,7 +40,9 @@ fallback, cached for an hour)
   from the new file. Downloads always serve the exact stored package bytes, song
   included when the package has one.
 - **Accounts** — register/login/logout, hashed passwords, CSRF-protected forms,
-  mapper profiles at `/users/<username>`, favourites.
+  mapper profiles at `/users/<username>`, an account page (`/account`) to manage
+  or delete your own uploads, and favourites (toggle on any map, listed on your
+  profile, counted across the site).
 - **Uploads** — `.biasbeatset`, `.biasbeat`, `.osz`, `.qp`, `.osu`, `.qua` (25 MB max).
   Metadata (title, artist, BPM, difficulties, note counts, keys) is parsed server-side;
   you confirm/edit details and attest you have the rights to share before publishing.
@@ -50,7 +57,11 @@ fallback, cached for an hour)
   place (id, downloads and favourites preserved), and a package matching someone
   else's listing is skipped.
 - **Moderation** — report button on every map; admin queue to hide/unhide/delete maps
-  and resolve reports. Hidden maps 404 for the public.
+  and resolve reports. Hidden maps 404 for the public (owner/admin still see them).
+- **Upload rules & copyright** — `/terms` page: every upload requires a rights
+  attestation (you confirm you have the right to share the file), and the page
+  documents the copyright/takedown request process. Beatmaps belong to their
+  mappers; infringing content is removed on request.
 - **Catalog contents** — the library starts empty; listings come from user uploads.
   (Earlier versions seeded 6 official K-pop starter sets and, before that, the
   game's built-in tutorials/originals. Those seeded rows are deleted automatically
@@ -63,9 +74,15 @@ fallback, cached for an hour)
 - **Postgres** when `DATABASE_URL` is set (Neon in production), **SQLite** otherwise —
   one small dual DB layer in `db.py`.
 - Uploaded packages are stored as **blobs in the database** (Render's free disk is
-  ephemeral and there's no object storage). 25 MB cap keeps this sane.
-- `app.py` routes · `parsing.py` upload validation/metadata · `seed.py` seed catalog ·
-  `templates/` + `static/` dark neon UI matching the game.
+  ephemeral and there's no object storage), along with the derived preview clip
+  and cover image. 25 MB cap keeps this sane. A background thread on boot
+  backfills preview clips/covers for older rows, one package at a time.
+- **Pillow** validates/downscales cover images; everything else is stdlib + Flask
+  (+ `psycopg` for Postgres, `gunicorn` in production).
+- `app.py` routes · `parsing.py` upload validation/metadata/preview+cover
+  extraction · `db.py` dual DB layer · `seed.py` seed catalog + legacy cleanup ·
+  `templates/` + `static/` dark neon UI matching the game. `/healthz` for
+  Render health checks.
 
 ## Run locally
 
@@ -79,7 +96,8 @@ SECRET_KEY=dev ADMIN_USERNAME=Cliftan python app.py
 Without `DATABASE_URL` it uses a local `biasbeat.db` SQLite file. The catalog
 starts empty unless `SEED_STARTER_CATALOG=1` is set.
 
-Tests:
+Tests (59 tests: catalog, accounts, uploads/bulk/replace, previews, covers,
+moderation, download-game resolution):
 
 ```bash
 pip install pytest
