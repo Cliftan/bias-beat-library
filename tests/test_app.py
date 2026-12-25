@@ -48,26 +48,36 @@ def register(client, username="mapper1", password="password123"):
 
 
 def make_biasbeat(title="Test Song", artist="Test Artist", keys=4, diff="Debut",
-                  creator="mapper1"):
+                  creator="mapper1", genre="K-Pop", tags=("test",), bpm=120,
+                  duration_ms=30000):
     notes = [{"time": 1000 + i * 500, "lane": i % keys} for i in range(40)]
     chart = {"format": "biasbeat-map", "version": 1, "map": {
         "id": "x", "title": title, "artist": artist, "creator": creator,
-        "difficultyName": diff, "genre": "K-Pop", "tags": ["test"], "keys": keys,
-        "bpm": 120, "offsetMs": 0, "durationMs": 30000, "notes": notes}}
+        "difficultyName": diff, "genre": genre, "tags": list(tags), "keys": keys,
+        "bpm": bpm, "offsetMs": 0, "durationMs": duration_ms, "notes": notes}}
     return json.dumps(chart).encode()
 
 
-def make_biasbeatset(title="Test Song", artist="Test Artist", creator="mapper1"):
+def make_biasbeatset(title="Test Song", artist="Test Artist", creator="mapper1",
+                     genre="K-Pop", tags=("test",), bpm=120, duration_ms=30000,
+                     diffs=(("debut.biasbeat", "Debut", 4),
+                            ("encore.biasbeat", "Encore", 7)),
+                     audio=None, audio_name="song.wav", background=None):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("debut.biasbeat",
-                    make_biasbeat(title, artist, creator=creator))
-        zf.writestr("encore.biasbeat",
-                    make_biasbeat(title, artist, keys=7, diff="Encore",
-                                  creator=creator))
+        for fname, diff, keys in diffs:
+            zf.writestr(fname, make_biasbeat(
+                title, artist, keys=keys, diff=diff, creator=creator,
+                genre=genre, tags=tags, bpm=bpm, duration_ms=duration_ms))
+        if audio is not None:
+            zf.writestr(audio_name, audio)
+        if background is not None:
+            zf.writestr("background.jpg", background)
         zf.writestr("manifest.json", json.dumps(
             {"format": "biasbeat-set", "title": title, "artist": artist,
-             "charts": ["debut.biasbeat", "encore.biasbeat"], "audio": None}))
+             "charts": [d[0] for d in diffs],
+             "audio": audio_name if audio is not None else None,
+             "background": "background.jpg" if background is not None else None}))
     return buf.getvalue()
 
 
@@ -703,16 +713,164 @@ def test_bulk_upload_duplicate_rerun_skipped(client, app):
     register(client, username="bulkdup")
     files = [(make_biasbeatset("Dup Song", "Artist A"), "dup.biasbeatset")]
     resp = bulk_upload(client, files, json_response=True)
-    assert resp.json["summary"] == {"published": 1, "skipped": 0, "error": 0}
+    assert resp.json["summary"] == {"published": 1, "updated": 0, "skipped": 0, "error": 0}
     bid = resp.json["results"][0]["beatmap_id"]
     assert resp.json["results"][0]["url"] == f"/beatmaps/{bid}"
     # Re-running the same batch skips instead of duplicating.
     resp = bulk_upload(client, files, json_response=True)
-    assert resp.json["summary"] == {"published": 0, "skipped": 1, "error": 0}
+    assert resp.json["summary"] == {"published": 0, "updated": 0, "skipped": 1, "error": 0}
     assert resp.json["results"][0]["beatmap_id"] == bid
     db = app.extensions["db"]
     assert db.query_one(
         "SELECT COUNT(*) AS n FROM beatmaps WHERE title = 'Dup Song'")["n"] == 1
+
+
+def test_bulk_reupload_updates_own_listing_in_place(client, app):
+    """Changed package, same normalized title+artist+mapper: the own
+    listing is refreshed in place — id, downloads, favourites,
+    reports, description and created date survive; blob (new
+    background), hash, difficulties, BPM/length, audio, genre/tags/
+    category come from the new package/upload."""
+    register(client, username="bulkupdater")
+    db = app.extensions["db"]
+    v1 = make_biasbeatset("Update Song", "Artist U", creator="bulkupdater")
+    resp = bulk_upload(client, [(v1, "update.biasbeatset")],
+                       json_response=True, category="Community")
+    assert resp.json["summary"] == {"published": 1, "updated": 0,
+                                    "skipped": 0, "error": 0}
+    bid = resp.json["results"][0]["beatmap_id"]
+    # History that must survive the update.
+    fan = db.insert("INSERT INTO users (username, username_lower,"
+                    " password_hash, created_at)"
+                    " VALUES ('fan9', 'fan9', 'x', '2026-12-24')")
+    db.execute("INSERT INTO favourites (user_id, beatmap_id, created_at)"
+               " VALUES (?, ?, '2026-12-24')", (fan, bid))
+    db.execute("INSERT INTO reports (beatmap_id, reporter_id, reason, created_at)"
+               " VALUES (?, ?, 'check this', '2026-12-24')", (bid, fan))
+    db.execute("UPDATE beatmaps SET downloads = 7, description = 'keep me',"
+               " created_at = '2020-01-02T03:04:05+00:00',"
+               " updated_at = '2020-01-02T03:04:05+00:00' WHERE id = ?", (bid,))
+
+    wav = make_wav()
+    # Case/spacing variants still match (normalized identity); new
+    # background + audio, new genre/tags/BPM/length/difficulties.
+    v2 = make_biasbeatset(
+        "update  song", "ARTIST U", creator="BulkUpdater", genre="Dance",
+        tags=("fresh",), bpm=128, duration_ms=45000,
+        diffs=(("debut.biasbeat", "Debut", 4),
+               ("comeback.biasbeat", "Comeback", 4)),
+        audio=wav, background=b"\xff\xd8new-background")
+    resp = bulk_upload(client, [(v2, "update-v2.biasbeatset")],
+                       json_response=True, category="Other", tags="shared2")
+    assert resp.json["summary"] == {"published": 0, "updated": 1,
+                                    "skipped": 0, "error": 0}
+    result = resp.json["results"][0]
+    assert result["status"] == "updated" and result["beatmap_id"] == bid
+    assert result["url"] == f"/beatmaps/{bid}"
+
+    assert db.query_one("SELECT COUNT(*) AS n FROM beatmaps"
+                        " WHERE LOWER(title) = 'update song'")["n"] == 1
+    row = db.query_one("SELECT * FROM beatmaps WHERE id = ?", (bid,))
+    assert row["downloads"] == 7 and row["description"] == "keep me"
+    assert row["created_at"] == "2020-01-02T03:04:05+00:00"
+    assert row["updated_at"] > "2020-01-02T03:04:05+00:00"
+    assert row["hidden"] == 0
+    assert row["genre"] == "Dance" and row["category"] == "Other"
+    assert "fresh" in row["tags"] and "shared2" in row["tags"]
+    assert "test" not in row["tags"]
+    assert row["bpm"] == 128 and row["length_sec"] == 45
+    assert row["file_hash"] == hashlib.sha256(v2).hexdigest()
+    assert row["file_size"] == len(v2) and row["file_name"] == "update-v2.biasbeatset"
+    assert row["has_audio"] == 1 and row["audio_name"] == "song.wav"
+    assert row["audio_mime"] == "audio/wav" and row["audio_size"] == len(wav)
+    diffs = [d["name"] for d in db.query(
+        "SELECT name FROM difficulties WHERE beatmap_id = ? ORDER BY name", (bid,))]
+    assert diffs == ["Comeback", "Debut"]  # Encore replaced
+    assert db.query_one("SELECT COUNT(*) AS n FROM favourites"
+                        " WHERE beatmap_id = ?", (bid,))["n"] == 1
+    assert db.query_one("SELECT COUNT(*) AS n FROM reports"
+                        " WHERE beatmap_id = ?", (bid,))["n"] == 1
+    # Download is the new package (background included); preview works.
+    resp = client.get(f"/beatmaps/{bid}/download")
+    assert resp.data == v2
+    with zipfile.ZipFile(io.BytesIO(resp.data)) as zf:
+        assert zf.read("background.jpg") == b"\xff\xd8new-background"
+    assert client.get(f"/beatmaps/{bid}/preview").data == wav
+
+    # No-JS fallback reports "updated" with a link to the same listing.
+    v3 = make_biasbeatset("Update Song", "Artist U", creator="bulkupdater",
+                          background=b"\xff\xd8third-background")
+    resp = bulk_upload(client, [(v3, "update-v3.biasbeatset")])
+    html = resp.data.decode()
+    assert "1 updated" in html and "Updated existing listing" in html
+    assert f'href="/beatmaps/{bid}"' in html
+    # Exact-hash re-upload of v3 still skips, leaving the row untouched.
+    before = db.query_one("SELECT file_hash, updated_at, downloads"
+                          " FROM beatmaps WHERE id = ?", (bid,))
+    resp = bulk_upload(client, [(v3, "update-v3.biasbeatset")],
+                       json_response=True)
+    assert resp.json["summary"] == {"published": 0, "updated": 0,
+                                    "skipped": 1, "error": 0}
+    assert resp.json["results"][0]["beatmap_id"] == bid
+    assert db.query_one("SELECT file_hash, updated_at, downloads"
+                        " FROM beatmaps WHERE id = ?", (bid,)) == before
+
+
+def test_bulk_reupload_other_users_listing_skipped(client, app):
+    """A changed package matching someone else's listing (same
+    title+artist+mapper) is skipped, never updated — also for admin."""
+    register(client, username="firstowner")
+    db = app.extensions["db"]
+    v1 = make_biasbeatset("Shared Song", "Artist S", creator="sharedmapper")
+    resp = bulk_upload(client, [(v1, "shared.biasbeatset")], json_response=True)
+    bid = resp.json["results"][0]["beatmap_id"]
+    owner_id = db.query_one("SELECT owner_id FROM beatmaps WHERE id = ?",
+                            (bid,))["owner_id"]
+    v2 = make_biasbeatset("Shared Song", "Artist S", creator="sharedmapper",
+                          background=b"\xff\xd8someone-elses-background")
+
+    for username in ("seconduser", "Cliftan"):  # regular user, then admin
+        client.post("/logout", data={"csrf_token": csrf(client)})
+        register(client, username=username)
+        resp = bulk_upload(client, [(v2, "shared-v2.biasbeatset")],
+                           json_response=True)
+        assert resp.json["summary"] == {"published": 0, "updated": 0,
+                                        "skipped": 1, "error": 0}, username
+        assert resp.json["results"][0]["beatmap_id"] == bid
+        assert resp.json["results"][0]["url"] == f"/beatmaps/{bid}"
+        row = db.query_one("SELECT owner_id, file_hash FROM beatmaps"
+                           " WHERE id = ?", (bid,))
+        assert row["owner_id"] == owner_id
+        assert row["file_hash"] == hashlib.sha256(v1).hexdigest()
+        assert db.query_one("SELECT COUNT(*) AS n FROM beatmaps"
+                            " WHERE title = 'Shared Song'")["n"] == 1
+
+
+def test_bulk_reupload_hidden_own_listing_stays_hidden(client, app):
+    """Updating a hidden own listing refreshes it but keeps it hidden;
+    genre/tags the package doesn't provide are preserved."""
+    register(client, username="hiddenowner")
+    db = app.extensions["db"]
+    v1 = make_biasbeatset("Hidden Song", "Artist H", creator="hiddenowner")
+    resp = bulk_upload(client, [(v1, "hidden.biasbeatset")], json_response=True)
+    bid = resp.json["results"][0]["beatmap_id"]
+    db.execute("UPDATE beatmaps SET hidden = 1 WHERE id = ?", (bid,))
+
+    v2 = make_biasbeatset("Hidden Song", "Artist H", creator="hiddenowner",
+                          genre="", tags=(),
+                          background=b"\xff\xd8hidden-background")
+    resp = bulk_upload(client, [(v2, "hidden-v2.biasbeatset")],
+                       json_response=True)
+    assert resp.json["summary"] == {"published": 0, "updated": 1,
+                                    "skipped": 0, "error": 0}
+    row = db.query_one("SELECT hidden, genre, tags, file_hash FROM beatmaps"
+                       " WHERE id = ?", (bid,))
+    assert row["hidden"] == 1
+    assert row["genre"] == "K-Pop" and row["tags"] == "test"  # preserved
+    assert row["file_hash"] == hashlib.sha256(v2).hexdigest()
+    assert client.get(f"/beatmaps/{bid}").status_code == 200  # owner
+    client.post("/logout", data={"csrf_token": csrf(client)})
+    assert client.get(f"/beatmaps/{bid}").status_code == 404  # public
 
 
 def test_bulk_upload_rights_required_and_login(client, app):
@@ -757,7 +915,7 @@ def test_bulk_upload_zip_bundle(client, app):
     resp = bulk_upload(client, [(bundle, "BiasBeat-All-My-Maps.zip")],
                        json_response=True)
     assert resp.status_code == 200
-    assert resp.json["summary"] == {"published": 2, "skipped": 0, "error": 0}
+    assert resp.json["summary"] == {"published": 2, "updated": 0, "skipped": 0, "error": 0}
     names = [r["file_name"] for r in resp.json["results"]]
     assert names == ["NewJeans-Hype-Boy.biasbeatset", "IVE-LOVE-DIVE.biasbeatset"]
     db = app.extensions["db"]
@@ -766,7 +924,7 @@ def test_bulk_upload_zip_bundle(client, app):
     # Re-uploading the same bundle skips both (duplicate protection).
     resp = bulk_upload(client, [(bundle, "BiasBeat-All-My-Maps.zip")],
                        json_response=True)
-    assert resp.json["summary"] == {"published": 0, "skipped": 2, "error": 0}
+    assert resp.json["summary"] == {"published": 0, "updated": 0, "skipped": 2, "error": 0}
 
 
 def test_bulk_upload_bundle_traversal_rejected(client, app):
@@ -777,7 +935,7 @@ def test_bulk_upload_bundle_traversal_rejected(client, app):
     ])
     resp = bulk_upload(client, [(bundle, "evil.zip")], json_response=True)
     assert resp.status_code == 200
-    assert resp.json["summary"] == {"published": 0, "skipped": 0, "error": 1}
+    assert resp.json["summary"] == {"published": 0, "updated": 0, "skipped": 0, "error": 1}
     assert "unsafe" in resp.json["results"][0]["message"]
     db = app.extensions["db"]
     assert db.query_one(
@@ -789,7 +947,7 @@ def test_bulk_upload_bundle_traversal_rejected(client, app):
         (make_bundle([("notes.txt", b"hi")]), "empty.zip"),
         (make_biasbeatset("Still Works", "Artist C"), "ok.biasbeatset"),
     ], json_response=True)
-    assert resp.json["summary"] == {"published": 1, "skipped": 0, "error": 1}
+    assert resp.json["summary"] == {"published": 1, "updated": 0, "skipped": 0, "error": 1}
 
 
 def test_pages_and_health(client):
@@ -856,7 +1014,7 @@ def test_bulk_upload_large_bundle_peak_memory(client, app):
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert resp.json["summary"] == {"published": 8, "skipped": 0, "error": 0}
+    assert resp.json["summary"] == {"published": 8, "updated": 0, "skipped": 0, "error": 0}
     assert peak < 64 * 1024 * 1024, f"peak {peak / 1048576:.1f} MB"
 
 

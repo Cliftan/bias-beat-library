@@ -7,8 +7,10 @@
 <h2>Bulk upload</h2>
 <p>Select or drop up to {{ max_bulk_files }} beatmaps ({{ max_bulk_mb }} MB total) and publish
 them all at once — or drop a <code>.zip</code> bundle containing beatmap packages and
-we'll unpack it. Title, artist, mapper, BPM and difficulties are read from each file;
-duplicates of your own listings are skipped, so re-running a batch is safe.</p>
+we'll unpack it. Title, artist, mapper, BPM and difficulties are read from each file.
+Re-running a batch is safe: identical files are skipped, and a changed package
+matching one of your own listings (same title, artist and mapper) updates that
+listing in place, keeping its downloads and favourites.</p>
 <form id="bulk-form" method="post" action="{{ url_for('upload_bulk') }}"
       enctype="multipart/form-data">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

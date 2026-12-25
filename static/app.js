@@ -89,8 +89,9 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
 
 // Bulk upload: maintain a removable file list, then send files one
 // request at a time (progress per file, no giant request body, and a
-// failure mid-batch keeps what already published — duplicates are
-// skipped server-side, so re-running is safe). Without JS the form
+// failure mid-batch keeps what already published — identical files
+// are skipped and changed packages update your own listings
+// server-side, so re-running is safe). Without JS the form
 // still posts all files at once to the same endpoint.
 (function () {
   var form = document.getElementById("bulk-form");
@@ -180,7 +181,7 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
     submit.disabled = true;
     submit.textContent = "Publishing…";
     resultsBox.textContent = "";
-    var counts = { published: 0, skipped: 0, error: 0 };
+    var counts = { published: 0, updated: 0, skipped: 0, error: 0 };
     var queue = selected.slice();
 
     function next() {
@@ -190,8 +191,9 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
         submit.disabled = false;
         submit.textContent = "Publish all";
         var p = document.createElement("p");
-        p.textContent = counts.published + " published · " + counts.skipped +
-          " skipped as duplicates · " + counts.error + " failed. ";
+        p.textContent = counts.published + " published · " + counts.updated +
+          " updated · " + counts.skipped + " skipped as duplicates · " +
+          counts.error + " failed. ";
         var a = document.createElement("a");
         a.href = "/";
         a.textContent = "Browse the catalog";
@@ -224,14 +226,16 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
         }
         // One selected file can be a .zip bundle -> many results.
         entry.statusEl.textContent = "";
-        var tally = { published: 0, skipped: 0, error: 0 };
+        var tally = { published: 0, updated: 0, skipped: 0, error: 0 };
         results.forEach(function (result) {
           counts[result.status]++;
           tally[result.status]++;
-          if (results.length > 1 || result.status !== "published") {
+          if (results.length > 1 ||
+              (result.status !== "published" && result.status !== "updated")) {
             var line = document.createElement("div");
             line.className = "bulk-detail";
             var icon = result.status === "published" ? "✅"
+              : result.status === "updated" ? "🔄"
               : result.status === "skipped" ? "⏭️" : "❌";
             line.textContent = icon + " " + result.file_name +
               (result.status === "published" ? " — published"
@@ -239,14 +243,19 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
             if (result.url) {
               var link = document.createElement("a");
               link.href = result.url;
-              link.textContent = result.status === "published" ? "View" : "View existing";
+              link.textContent = result.status === "skipped"
+                ? "View existing" : "View";
               line.appendChild(link);
             }
             entry.statusEl.appendChild(line);
           }
         });
-        if (results.length === 1 && results[0].status === "published") {
-          setStatus(entry, "✅ Published", "published");
+        if (results.length === 1 &&
+            (results[0].status === "published" ||
+             results[0].status === "updated")) {
+          var done = results[0].status === "updated";
+          setStatus(entry, done ? "🔄 Updated existing listing" : "✅ Published",
+                    results[0].status);
           if (results[0].url) {
             var link = document.createElement("a");
             link.href = results[0].url;
@@ -256,11 +265,13 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
           }
         } else {
           entry.li.className = "bulk-item " +
-            (tally.error && !tally.published ? "error"
-             : tally.published ? "published" : "skipped");
+            (tally.error && !tally.published && !tally.updated ? "error"
+             : tally.published ? "published"
+             : tally.updated ? "updated" : "skipped");
           entry.statusEl.insertBefore(
             document.createTextNode(
-              tally.published + " published · " + tally.skipped +
+              tally.published + " published · " + tally.updated +
+              " updated · " + tally.skipped +
               " skipped · " + tally.error + " failed"),
             entry.statusEl.firstChild);
         }

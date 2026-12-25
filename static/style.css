@@ -117,6 +117,7 @@ footer{border-top:1px solid var(--border);padding:1.5rem;text-align:center;color
 .bulk-name{font-weight:600;overflow-wrap:anywhere}
 .bulk-status{color:var(--muted);font-size:.9rem}
 .bulk-item.published{border-color:#1f7a4d}
+.bulk-item.updated{border-color:#1f6a8a}
 .bulk-item.skipped{border-color:#8a6d1f}
 .bulk-item.error{border-color:#8c2547}
 .bulk-detail{font-size:.85rem;margin-top:.2rem}

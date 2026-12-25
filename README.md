@@ -33,9 +33,11 @@ game, create an account, and upload your own charts.
 - **Bulk upload** — select/drop up to 20 beatmaps at once (250 MB total), or drop a
   `.zip` bundle containing beatmap packages and it unpacks them. Each map publishes
   from its parsed metadata (mapper credit preserved) with a shared category/tags and
-  one rights attestation; per-file results report published/skipped/failed, and
-  duplicates of your own listings (same file hash, or title+artist+mapper) are
-  skipped so re-running a batch is safe.
+  one rights attestation; per-file results report published/updated/skipped/failed.
+  Re-running a batch is safe: an identical file (same hash) is skipped, a changed
+  package matching your own listing (title+artist+mapper) updates that listing in
+  place (id, downloads and favourites preserved), and a package matching someone
+  else's listing is skipped.
 - **Moderation** — report button on every map; admin queue to hide/unhide/delete maps
   and resolve reports. Hidden maps 404 for the public.
 - **Catalog contents** — the library starts empty; listings come from user uploads.

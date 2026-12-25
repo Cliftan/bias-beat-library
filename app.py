@@ -301,24 +301,89 @@ def create_app(config=None):
                        (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
         return bid
 
-    def find_duplicate(owner_id, parsed, mapper_name, data, digest=None):
-        """Existing listing by this uploader for the same map, or None.
+    def normalize_identity(value):
+        """Case/whitespace-insensitive identity for duplicate matching."""
+        return " ".join(str(value or "").split()).casefold()
 
-        Exact file hash wins; title+artist+mapper catches re-exports
-        of the same chart. Makes re-running a bulk batch safe.
+    def find_bulk_match(owner_id, parsed, mapper_name, digest):
+        """Classify a bulk-uploaded package against existing listings.
+
+        Returns (kind, row): "exact" for an identical file hash
+        (any owner — re-running a batch is a no-op), "own" for the
+        uploader's own listing with the same normalized
+        title+artist+mapper but a different hash (updated in place),
+        "other" for someone else's listing with that identity
+        (skipped, never updated — admins included), or (None, None)
+        for a genuinely new map. Identity columns only, never blobs.
         """
-        digest = digest or hashlib.sha256(data).hexdigest()
-        row = db.query_one(
-            "SELECT id, title FROM beatmaps WHERE owner_id = ? AND file_hash = ?",
-            (owner_id, digest))
-        if row:
-            return row
-        return db.query_one(
-            "SELECT id, title FROM beatmaps WHERE owner_id = ?"
-            " AND LOWER(title) = ? AND LOWER(artist) = ?"
-            " AND LOWER(mapper_name) = ?",
-            (owner_id, parsed["title"].lower(), parsed["artist"].lower(),
-             mapper_name.lower()))
+        exact = db.query(
+            "SELECT id, owner_id, hidden, title FROM beatmaps"
+            " WHERE file_hash = ? ORDER BY id ASC", (digest,))
+        if exact:
+            # Prefer the uploader's own row for the result link.
+            own_exact = [r for r in exact if r["owner_id"] == owner_id]
+            return "exact", (own_exact or exact)[0]
+        identity = (normalize_identity(parsed["title"]),
+                    normalize_identity(parsed["artist"]),
+                    normalize_identity(mapper_name))
+        # Normalized matching (collapsed whitespace, casefold) can't
+        # be expressed portably in SQLite+Postgres SQL, so scan the
+        # blob-free identity columns; the catalog is small and each
+        # row here is a few short strings.
+        rows = db.query(
+            "SELECT id, owner_id, hidden, title, artist, mapper_name,"
+            " genre, tags FROM beatmaps ORDER BY id ASC")
+        other = None
+        for row in rows:
+            if (normalize_identity(row["title"]),
+                    normalize_identity(row["artist"]),
+                    normalize_identity(row["mapper_name"])) != identity:
+                continue
+            if row["owner_id"] == owner_id:
+                return "own", row
+            other = other or row
+        return ("other", other) if other else (None, None)
+
+    def update_listing_in_place(existing, owner_id, mapper_name, parsed,
+                                file_name, data, digest, category,
+                                shared_tags):
+        """Refresh the uploader's own listing from a re-uploaded package.
+
+        Replaces the package blob (new background/audio included),
+        hash, difficulties, BPM/length and preview-audio metadata,
+        plus genre/tags/category where the package/upload provides
+        them. Preserves the listing id, owner, description, hidden
+        state, download count, favourites, reports and created date
+        (none of those columns are touched); bumps updated_at.
+        """
+        audio = parsed.get("audio")
+        genre = parsed["genre"][:60] or existing["genre"]
+        tags = merge_tags(parsed["tags"], shared_tags) or existing["tags"]
+        db.execute(
+            "UPDATE beatmaps SET mapper_name = ?, title = ?, artist = ?,"
+            " genre = ?, category = ?, tags = ?, bpm = ?, length_sec = ?,"
+            " file_name = ?, file_blob = ?, file_size = ?, file_hash = ?,"
+            " content_type = ?, has_audio = ?, audio_name = ?,"
+            " audio_mime = ?, audio_size = ?, audio_checked = 1,"
+            " updated_at = ? WHERE id = ? AND owner_id = ?",
+            (mapper_name, parsed["title"][:200] or "Untitled",
+             parsed["artist"][:200], genre, category, tags,
+             parsed["bpm"], parsed["length_sec"], file_name,
+             db.blob(data), len(data), digest,
+             CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
+             1 if audio else 0,
+             audio["name"] if audio else None,
+             audio["mime"] if audio else None,
+             audio["size"] if audio else 0,
+             now_iso(), existing["id"], owner_id))
+        db.execute("DELETE FROM difficulties WHERE beatmap_id = ?",
+                   (existing["id"],))
+        for d in parsed["difficulties"]:
+            db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
+                       " note_count) VALUES (?, ?, ?, ?, ?)",
+                       (existing["id"], d["name"], d["keys"], d["star_rating"],
+                        d["note_count"]))
+        return existing["id"]
 
     # ---------- catalog ----------
     @app.route("/")
@@ -618,9 +683,12 @@ def create_app(config=None):
         """Publish many beatmaps in one go from their parsed metadata.
 
         Each file is validated/published independently — one bad file
-        never fails the batch — and exact duplicates of the uploader's
-        own listings are skipped, so re-running a batch is safe. A
-        .zip bundle expands to the beatmap packages inside it. The
+        never fails the batch. Re-running a batch is safe: an identical
+        file (same hash) is skipped, a changed package matching the
+        uploader's own listing (title+artist+mapper) updates that
+        listing in place, and a package matching someone else's
+        listing is skipped. A .zip bundle expands to the beatmap
+        packages inside it. The
         upload page's JS sends files one request at a time (progress +
         no giant request body); a plain multi-file form post works too
         and gets an HTML results page instead of JSON.
@@ -729,12 +797,30 @@ def create_app(config=None):
                     mapper = parsed["mapper"] or g.user["username"]
                     result["title"] = parsed["title"]
                     result["artist"] = parsed["artist"]
-                    duplicate = find_duplicate(g.user["id"], parsed, mapper, data, digest)
-                    if duplicate:
+                    kind, existing = find_bulk_match(
+                        g.user["id"], parsed, mapper, digest)
+                    if kind in ("exact", "other"):
+                        # Identical file, or someone else's listing:
+                        # never touch it (admins included). Link only
+                        # when the uploader may actually view it — a
+                        # hidden listing of someone else's stays
+                        # unlinked for non-admins.
+                        viewable = (not existing["hidden"]
+                                    or existing["owner_id"] == g.user["id"]
+                                    or g.user["is_admin"])
                         result.update(
-                            status="skipped", beatmap_id=duplicate["id"],
-                            url=url_for("beatmap_detail", bid=duplicate["id"]),
+                            status="skipped", beatmap_id=existing["id"],
+                            url=(url_for("beatmap_detail", bid=existing["id"])
+                                 if viewable else None),
                             message="Already in the library — skipped.")
+                    elif kind == "own":
+                        bid = update_listing_in_place(
+                            existing, g.user["id"], mapper, parsed, name,
+                            data, digest, category, shared_tags)
+                        result.update(
+                            status="updated", beatmap_id=bid,
+                            url=url_for("beatmap_detail", bid=bid),
+                            message="Updated existing listing.")
                     else:
                         bid = publish_beatmap(
                             g.user["id"], mapper, parsed, name, data,
@@ -763,7 +849,7 @@ def create_app(config=None):
                 zf.close()
 
         summary = {status: sum(1 for r in results if r["status"] == status)
-                   for status in ("published", "skipped", "error")}
+                   for status in ("published", "updated", "skipped", "error")}
         if wants_json:
             return jsonify({"results": results, "summary": summary})
         return render_template("bulk_results.html", results=results, summary=summary)

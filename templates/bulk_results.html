@@ -1,13 +1,15 @@
 {% extends "base.html" %}{% block title %}Bulk upload results · Bias Beat Library{% endblock %}
 {% block content %}<section class="form-card wide"><h1>Bulk upload results</h1>
-<p>{{ summary.published }} published · {{ summary.skipped }} skipped as duplicates ·
-{{ summary.error }} failed.</p>
+<p>{{ summary.published }} published · {{ summary.updated }} updated ·
+{{ summary.skipped }} skipped as duplicates · {{ summary.error }} failed.</p>
 <ul class="bulk-list">
 {% for r in results %}
 <li class="bulk-item {{ r.status }}">
   <span class="bulk-name">{{ r.file_name }}</span>
   <span class="bulk-status">
   {%- if r.status == 'published' %}✅ Published
+    {%- if r.url %} — <a href="{{ r.url }}">{{ r.artist }} – {{ r.title }}</a>{% endif %}
+  {%- elif r.status == 'updated' %}🔄 Updated existing listing
     {%- if r.url %} — <a href="{{ r.url }}">{{ r.artist }} – {{ r.title }}</a>{% endif %}
   {%- elif r.status == 'skipped' %}⏭️ {{ r.message }}
     {%- if r.url %} <a href="{{ r.url }}">View existing listing</a>{% endif %}
