@@ -15,6 +15,13 @@ fallback, cached for an hour)
   sorting (featured/newest/downloads/favourites/hardest), pagination.
 - **Beatmap pages** — `/beatmaps/<id>` with difficulties, star ratings, note counts,
   BPM/length, download + favourite counts.
+- **Cover images** — when an uploaded package contains a background image
+  (manifest/chart-declared, `background.*`, or the largest image entry), it is
+  validated by magic bytes, downscaled to ≤1600 px and re-encoded as JPEG
+  (Pillow; stored as `cover_blob`), then shown on catalog cards and the
+  beatmap page hero via `GET /beatmaps/<id>/cover` (ETag + immutable
+  private caching, `?v=<hash>` cache-busting). Listings without a usable
+  image keep the gradient cover. Existing rows are backfilled on boot.
 - **Song previews** — when an uploaded package contains audio (mp3/ogg/wav/m4a),
   its catalog card and beatmap page get a ▶ Preview button. Like osu!, playback
   starts ~25% into the track and stops after 30 s. For MP3s a ~30 s clip is

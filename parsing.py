@@ -35,6 +35,20 @@ AUDIO_TYPES = {
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
 }
+# Background/cover image entries inside a package. Only these
+# extensions are ever extracted, and the bytes must match the magic
+# for the claimed type (see process_cover_image).
+IMAGE_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+MAX_COVER_SOURCE_BYTES = 15 * 1024 * 1024   # largest image entry read
+MAX_COVER_STORED_BYTES = 2 * 1024 * 1024    # stored cover cap
+MAX_COVER_PIXELS = 40_000_000               # decompression-bomb guard
+MAX_COVER_DIMENSION = 1600                  # stored cover max w/h
 
 
 class UploadError(ValueError):
@@ -198,8 +212,8 @@ def _audio_entry_info(info):
             "size": info.file_size}
 
 
-def _manifest_audio_name(zf, infos):
-    """Audio filename declared by a .biasbeatset manifest.json, if any."""
+def _manifest_field_name(zf, infos, field):
+    """Filename declared for `field` in a .biasbeatset manifest."""
     for info in infos:
         if os.path.basename(info.filename).lower() != "manifest.json":
             continue
@@ -209,11 +223,15 @@ def _manifest_audio_name(zf, infos):
             manifest = json.loads(zf.read(info).decode("utf-8", errors="replace"))
         except Exception:
             return None
-        audio = manifest.get("audio") if isinstance(manifest, dict) else None
-        if isinstance(audio, dict):
-            audio = audio.get("file") or audio.get("filename") or audio.get("name")
-        return audio if isinstance(audio, str) and audio else None
+        value = manifest.get(field) if isinstance(manifest, dict) else None
+        if isinstance(value, dict):
+            value = value.get("file") or value.get("filename") or value.get("name")
+        return value if isinstance(value, str) and value else None
     return None
+
+
+def _manifest_audio_name(zf, infos):
+    return _manifest_field_name(zf, infos, "audio")
 
 
 def find_package_audio(data):
@@ -272,6 +290,190 @@ def extract_package_audio(data, entry_name):
         return zf.read(info)
     except Exception:
         return None
+
+
+def _image_entry_info(info):
+    ext = os.path.splitext(info.filename)[1].lower()
+    return {"name": info.filename, "mime": IMAGE_TYPES[ext],
+            "size": info.file_size}
+
+
+def _chart_background_names(zf, infos):
+    """Background filenames declared inside charts (.osu Events,
+    .qua BackgroundFile, .biasbeat background field)."""
+    names = []
+    for info in infos:
+        ext = os.path.splitext(info.filename)[1].lower()
+        if ext not in CHART_EXTS or _is_traversal(info.filename) \
+                or info.file_size > 5 * 1024 * 1024:
+            continue
+        try:
+            text = zf.read(info).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        if ext == ".osu":
+            # [Events] background line: 0,0,"bg.jpg",0,0
+            for line in text.splitlines():
+                m = re.match(r'\s*0\s*,\s*0\s*,\s*"([^"]+)"', line)
+                if m:
+                    names.append(m.group(1))
+                    break
+        elif ext == ".qua":
+            m = re.search(r"(?mi)^BackgroundFile:\s*(.+)$", text)
+            if m:
+                names.append(m.group(1).strip().strip("'\""))
+        else:  # .biasbeat JSON
+            try:
+                data = json.loads(text)
+            except Exception:
+                continue
+            chart = data.get("map") if isinstance(data, dict) else None
+            if not isinstance(chart, dict):
+                chart = data if isinstance(data, dict) else {}
+            for key in ("background", "backgroundFile", "cover"):
+                value = chart.get(key)
+                if isinstance(value, dict):
+                    value = value.get("file") or value.get("name")
+                if isinstance(value, str) and value:
+                    names.append(value)
+                    break
+    return names
+
+
+def find_package_cover(data):
+    """Locate the background/cover image entry inside a package zip.
+
+    Returns {"name", "mime", "size"} or None. Preference order: the
+    background declared in manifest.json, then one declared inside a
+    chart, then an entry actually named background/cover/bg, then the
+    largest image entry (the backdrop, not a skin element). Unsafe
+    paths and oversized entries are never selected. Never raises.
+    """
+    if not data or data[:2] != b"PK":
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        infos = zf.infolist()
+    except Exception:
+        return None
+    if len(infos) > MAX_ZIP_ENTRIES:
+        return None
+    candidates = []
+    for info in infos:
+        name = info.filename
+        if name.endswith("/") or _is_traversal(name):
+            continue
+        if os.path.splitext(name)[1].lower() in IMAGE_TYPES \
+                and 0 < info.file_size <= MAX_COVER_SOURCE_BYTES:
+            candidates.append(info)
+    if not candidates:
+        return None
+
+    def match(declared):
+        if not declared or _is_traversal(declared):
+            return None
+        base = os.path.basename(declared.replace("\\", "/")).lower()
+        for info in candidates:
+            if info.filename == declared or \
+                    os.path.basename(info.filename).lower() == base:
+                return _image_entry_info(info)
+        return None
+
+    hit = match(_manifest_field_name(zf, infos, "background"))
+    if hit:
+        return hit
+    for declared in _chart_background_names(zf, infos):
+        hit = match(declared)
+        if hit:
+            return hit
+    named = [i for i in candidates
+             if os.path.splitext(os.path.basename(i.filename))[0].lower()
+             in ("background", "cover", "bg", "backdrop")]
+    if named:
+        return _image_entry_info(max(named, key=lambda i: i.file_size))
+    return _image_entry_info(max(candidates, key=lambda i: i.file_size))
+
+
+def _image_magic_mime(raw):
+    """Mime from magic bytes, or None if not a supported image."""
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+def process_cover_image(raw, claimed_mime=None):
+    """Validate + normalize cover bytes for storage.
+
+    Returns {"blob", "mime", "size"} or None. Magic bytes must be a
+    supported image (a renamed executable/zip never passes). With
+    Pillow available the image is fully decoded (pixel cap against
+    decompression bombs), EXIF-rotated, downscaled to at most
+    MAX_COVER_DIMENSION px and re-encoded as JPEG — which also
+    strips metadata and any appended payload. Without Pillow the
+    original is stored only if already within the size cap.
+    """
+    if not raw or len(raw) > MAX_COVER_SOURCE_BYTES:
+        return None
+    mime = _image_magic_mime(raw)
+    if mime is None:
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        if len(raw) > MAX_COVER_STORED_BYTES:
+            return None
+        return {"blob": bytes(raw), "mime": mime, "size": len(raw)}
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.width * img.height > MAX_COVER_PIXELS:
+                return None
+            img = ImageOps.exif_transpose(img)
+            img.load()
+            if img.mode not in ("RGB", "L"):
+                background = Image.new("RGB", img.size, (13, 10, 26))
+                if img.mode in ("RGBA", "LA", "PA") or \
+                        (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    background.paste(rgba, mask=rgba.split()[3])
+                    img = background
+                else:
+                    img = img.convert("RGB")
+            img.thumbnail((MAX_COVER_DIMENSION, MAX_COVER_DIMENSION),
+                          Image.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=82, optimize=True)
+            blob = out.getvalue()
+    except Exception:
+        return None
+    if not blob or len(blob) > MAX_COVER_STORED_BYTES:
+        return None
+    return {"blob": blob, "mime": "image/jpeg", "size": len(blob)}
+
+
+def build_package_cover(data):
+    """Stored-cover dict {"blob","mime","size","name"} for a package,
+    or None when it has no usable background image. Never raises."""
+    info = find_package_cover(data)
+    if not info:
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        entry = zf.getinfo(info["name"])
+        if entry.file_size > MAX_COVER_SOURCE_BYTES:
+            return None
+        raw = zf.read(entry)
+    except Exception:
+        return None
+    cover = process_cover_image(raw, info["mime"])
+    if cover:
+        cover["name"] = info["name"]
+    return cover
 
 
 def _mp3_frame_sync(data, pos):
@@ -361,7 +563,8 @@ def parse_upload(filename, data):
     Returns dict: title, artist, mapper, genre, tags, bpm, length_sec,
     difficulties [ {name, keys, star_rating, note_count} ], ext, and
     audio ({"name", "mime", "size"} for packages containing a song
-    file, else None — single charts never carry audio).
+    file, else None — single charts never carry audio), and cover
+    (same shape, for the package background image).
     Raises UploadError with a user-facing message.
     """
     if not data:
@@ -387,6 +590,7 @@ def parse_upload(filename, data):
         "difficulties": [c["difficulty"] for c in charts],
         "ext": ext,
         "audio": find_package_audio(data) if ext in PACKAGE_EXTS else None,
+        "cover": find_package_cover(data) if ext in PACKAGE_EXTS else None,
     }
 
 

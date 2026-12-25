@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block title %}{{ bm.artist }} – {{ bm.title }} · Bias Beat Library{% endblock %}
 {% block content %}
-<section class="detail-head cover" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+<section class="detail-head cover{{ ' has-cover' if bm.cover_size }}" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+  {% if bm.cover_size %}<img class="cover-img" alt=""
+    src="{{ url_for('beatmap_cover', bid=bm.id) }}{% if bm.cover_hash %}?v={{ bm.cover_hash[:12] }}{% endif %}">{% endif %}
   <span class="cover-title big">{{ bm.title }}</span>
   <span class="cover-artist">{{ bm.artist }}</span>
   {% if bm.hidden %}<span class="badge danger">Hidden by moderation</span>{% endif %}

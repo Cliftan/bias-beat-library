@@ -12,8 +12,10 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app import create_app  # noqa: E402
-from parsing import (UploadError, extract_package_audio,  # noqa: E402
-                     find_package_audio, make_preview_clip, parse_upload)
+from parsing import (UploadError, build_package_cover,  # noqa: E402
+                     extract_package_audio, find_package_audio,
+                     find_package_cover, make_preview_clip, parse_upload,
+                     process_cover_image)
 
 
 @pytest.fixture()
@@ -1384,3 +1386,199 @@ def test_download_game_button_href(client):
     html = client.get("/").get_data(as_text=True)
     assert 'href="/download-game"' in html
     assert "releases/tag/v1.1.0" not in html
+
+
+# ---------- cover images ----------
+
+def make_image(width=800, height=450, color=(200, 40, 120), fmt="JPEG"):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, fmt)
+    return buf.getvalue()
+
+
+def test_cover_served_and_shown_on_card_and_detail(client, app):
+    register(client, username="covermapper")
+    package = make_biasbeatset(background=make_image(2400, 1350))
+    bid = upload_and_publish(client, package, "with-cover.biasbeatset")
+    db = app.extensions["db"]
+    row = db.query_one(
+        "SELECT cover_mime, cover_size, cover_hash, cover_checked"
+        " FROM beatmaps WHERE id = ?", (bid,))
+    assert row["cover_checked"] == 1 and row["cover_mime"] == "image/jpeg"
+    assert 0 < row["cover_size"] <= 2 * 1024 * 1024
+    assert row["cover_hash"] == hashlib.sha256(
+        client.get(f"/beatmaps/{bid}/cover").data).hexdigest()
+    resp = client.get(f"/beatmaps/{bid}/cover")
+    assert resp.status_code == 200
+    assert resp.mimetype == "image/jpeg"
+    assert resp.headers["ETag"] == f'"{row["cover_hash"]}"'
+    assert "immutable" in resp.headers["Cache-Control"]
+    # Downscaled to the stored-dimension cap.
+    from PIL import Image
+    with Image.open(io.BytesIO(resp.data)) as img:
+        assert max(img.size) <= 1600
+    # Conditional request revalidates to 304 with no body.
+    resp = client.get(f"/beatmaps/{bid}/cover",
+                      headers={"If-None-Match": f'"{row["cover_hash"]}"'})
+    assert resp.status_code == 304 and resp.data == b""
+    # Card + detail render the image (lazy on cards), gradient class kept.
+    home = client.get("/").data.decode()
+    assert f'/beatmaps/{bid}/cover?v={row["cover_hash"][:12]}' in home
+    assert 'class="cover-img" loading="lazy"' in home
+    detail = client.get(f"/beatmaps/{bid}").data.decode()
+    assert f'/beatmaps/{bid}/cover?v={row["cover_hash"][:12]}' in detail
+    assert "has-cover" in detail
+
+
+def test_no_cover_falls_back_to_gradient(client, app):
+    register(client, username="nocover")
+    # Charts-only package: no image, cover 404s, no <img> rendered.
+    bid = upload_and_publish(client, make_biasbeatset(), "plain.biasbeatset")
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 404
+    assert f"/beatmaps/{bid}/cover" not in client.get(f"/beatmaps/{bid}").data.decode()
+    # Fake image bytes (magic only, undecodable) never become a cover.
+    bid = upload_and_publish(
+        client, make_biasbeatset("Fake Bg", background=b"\xff\xd8\xffnot-a-jpeg"),
+        "fake.biasbeatset")
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 404
+    row = app.extensions["db"].query_one(
+        "SELECT cover_size, cover_checked FROM beatmaps WHERE id = ?", (bid,))
+    assert row["cover_size"] == 0 and row["cover_checked"] == 1
+    # Single chart upload has no cover either.
+    bid = upload_and_publish(client, make_biasbeat(), "single.biasbeat")
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 404
+
+
+def test_cover_hidden_map_blocked_for_public(client):
+    register(client, username="coverhidden")
+    bid = upload_and_publish(
+        client, make_biasbeatset(background=make_image()), "h.biasbeatset")
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 200
+    client.post("/logout", data={"csrf_token": csrf(client)})
+    register(client, username="Cliftan")  # admin
+    client.post(f"/admin/beatmaps/{bid}/toggle-hidden",
+                data={"csrf_token": csrf(client)})
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 200  # admin
+    client.post("/logout", data={"csrf_token": csrf(client)})
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 404  # public
+
+
+def test_cover_backfill_on_boot(client, app, tmp_path):
+    """Rows stored before covers existed (cover_checked=0) get their
+    cover extracted by the boot backfill thread."""
+    db = app.extensions["db"]
+    package = make_biasbeatset(background=make_image())
+    bid = db.insert(
+        "INSERT INTO beatmaps (mapper_name, title, artist, category, file_name,"
+        " file_blob, file_size, content_type, created_at, updated_at)"
+        " VALUES ('mapper1', 'Legacy Cover', 'Someone', 'Community',"
+        " 'legacy.biasbeatset', ?, ?, 'application/zip',"
+        " '2026-12-24', '2026-12-24')",
+        (db.blob(package), len(package)))
+    app2 = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                       "SQLITE_PATH": str(tmp_path / "test.db"),
+                       "ADMIN_USERNAME": "Cliftan"})
+    app2.extensions["preview_clip_thread"].join(timeout=30)
+    row = app2.extensions["db"].query_one(
+        "SELECT cover_size, cover_checked FROM beatmaps WHERE id = ?", (bid,))
+    assert row["cover_checked"] == 1 and row["cover_size"] > 0
+    resp = app2.test_client().get(f"/beatmaps/{bid}/cover")
+    assert resp.status_code == 200 and resp.mimetype == "image/jpeg"
+    assert len(resp.data) == row["cover_size"]
+
+
+def test_cover_refreshed_on_bulk_update_and_replace(client, app):
+    register(client, username="coverupdater")
+    db = app.extensions["db"]
+    v1 = make_biasbeatset("Cover Song", "Artist C", creator="coverupdater",
+                          background=make_image(color=(255, 0, 0)))
+    resp = bulk_upload(client, [(v1, "c1.biasbeatset")], json_response=True)
+    bid = resp.json["results"][0]["beatmap_id"]
+    hash1 = db.query_one("SELECT cover_hash FROM beatmaps WHERE id = ?",
+                         (bid,))["cover_hash"]
+    assert hash1
+    # Bulk re-upload with a different background refreshes the cover.
+    v2 = make_biasbeatset("Cover Song", "Artist C", creator="coverupdater",
+                          background=make_image(color=(0, 0, 255)))
+    resp = bulk_upload(client, [(v2, "c2.biasbeatset")], json_response=True)
+    assert resp.json["results"][0]["status"] == "updated"
+    hash2 = db.query_one("SELECT cover_hash FROM beatmaps WHERE id = ?",
+                         (bid,))["cover_hash"]
+    assert hash2 and hash2 != hash1
+    # Replace with a charts-only package clears the cover.
+    resp = replace(client, bid, make_biasbeatset("Cover Song", "Artist C"))
+    assert resp.status_code == 302
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 404
+    # Replace again with a background restores it.
+    resp = replace(client, bid, make_biasbeatset(
+        "Cover Song", "Artist C", background=make_image(color=(0, 200, 0))))
+    assert resp.status_code == 302
+    assert client.get(f"/beatmaps/{bid}/cover").status_code == 200
+
+
+def test_find_package_cover_units():
+    # Manifest-declared background wins over a larger image.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("chart.biasbeat", make_biasbeat())
+        zf.writestr("bg.jpg", b"x" * 100)
+        zf.writestr("huge.png", b"y" * 5000)
+        zf.writestr("manifest.json", json.dumps({"background": "bg.jpg"}))
+    assert find_package_cover(buf.getvalue())["name"] == "bg.jpg"
+    # Chart-declared background (.osu Events) wins over largest.
+    osu = ("osu file format v14\n[Events]\n0,0,\"art.jpg\",0,0\n"
+           "[Metadata]\nTitle:T\nArtist:A\nCreator:m\nVersion:Hard\n"
+           "[Difficulty]\nCircleSize:4\n[HitObjects]\n64,192,1000,1,0\n")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("hard.osu", osu)
+        zf.writestr("art.jpg", b"x" * 100)
+        zf.writestr("skin.png", b"y" * 5000)
+    assert find_package_cover(buf.getvalue())["name"] == "art.jpg"
+    # background.* name beats a larger unnamed image; else largest wins.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("chart.biasbeat", make_biasbeat())
+        zf.writestr("background.png", b"x" * 100)
+        zf.writestr("other.jpg", b"y" * 5000)
+    assert find_package_cover(buf.getvalue())["name"] == "background.png"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("chart.biasbeat", make_biasbeat())
+        zf.writestr("small.jpg", b"x" * 10)
+        zf.writestr("big.webp", b"y" * 999)
+    assert find_package_cover(buf.getvalue())["name"] == "big.webp"
+    # Traversal entries / traversal declarations are never selected.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("../evil.jpg", b"x" * 100)
+        zf.writestr("chart.biasbeat", make_biasbeat())
+        zf.writestr("manifest.json",
+                    json.dumps({"background": "../evil.jpg"}))
+    assert find_package_cover(buf.getvalue()) is None
+    assert find_package_cover(make_biasbeatset()) is None
+    assert find_package_cover(b"not a zip") is None
+    # parse_upload surfaces cover metadata for packages only.
+    package = make_biasbeatset(background=make_image())
+    assert parse_upload("a.biasbeatset", package)["cover"]["name"] == "background.jpg"
+    assert parse_upload("a.biasbeat", make_biasbeat())["cover"] is None
+
+
+def test_process_cover_image_units():
+    # PNG input is re-encoded to JPEG; alpha composites cleanly.
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGBA", (64, 64), (10, 20, 30, 128)).save(buf, "PNG")
+    cover = process_cover_image(buf.getvalue(), "image/png")
+    assert cover["mime"] == "image/jpeg"
+    assert cover["blob"][:3] == b"\xff\xd8\xff"
+    # Non-images and magic-only fakes are rejected.
+    assert process_cover_image(b"MZ" + b"\x00" * 100, "image/jpeg") is None
+    assert process_cover_image(b"\xff\xd8\xffgarbage", "image/jpeg") is None
+    assert process_cover_image(b"", "image/jpeg") is None
+    assert process_cover_image(None, "image/jpeg") is None
+    # build_package_cover end-to-end / no-background package.
+    assert build_package_cover(make_biasbeatset()) is None
+    cover = build_package_cover(make_biasbeatset(background=make_image()))
+    assert cover["name"] == "background.jpg" and cover["size"] > 0

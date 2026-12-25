@@ -25,8 +25,8 @@ import io
 
 from db import DB
 from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
-                     extract_package_audio, find_package_audio,
-                     make_preview_clip, parse_upload)
+                     build_package_cover, extract_package_audio,
+                     find_package_audio, make_preview_clip, parse_upload)
 from seed import seed_catalog
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
@@ -52,6 +52,9 @@ BEATMAP_COLUMNS = (
     "category", "tags", "description", "bpm", "length_sec", "file_name",
     "file_size", "file_hash", "content_type", "has_audio", "audio_name",
     "audio_mime", "audio_size", "audio_checked", "preview_size",
+    # Cover metadata only — cover_blob itself is never selected in
+    # listings (same memory lesson as file_blob/preview_blob).
+    "cover_mime", "cover_size", "cover_hash",
     "external_url",
     "seed_key", "hidden", "downloads", "created_at", "updated_at",
 )
@@ -272,6 +275,57 @@ def backfill_preview_clips(db):
     return len(ids)
 
 
+def cover_columns(db, data):
+    """(blob, mime, size, hash) SQL params for a package's cover.
+
+    All-None/0 when the package has no usable background image —
+    the catalog then falls back to the gradient cover.
+    """
+    cover = build_package_cover(data) if data else None
+    if not cover:
+        return None, None, 0, None
+    return (db.blob(cover["blob"]), cover["mime"], cover["size"],
+            hashlib.sha256(cover["blob"]).hexdigest())
+
+
+def backfill_covers(db):
+    """Extract covers for rows stored before covers existed.
+
+    One package blob at a time; each row inspected once
+    (cover_checked). Background thread on boot, like preview clips:
+    cards show the gradient until a row's cover lands.
+    """
+    ids = [r["id"] for r in db.query(
+        "SELECT id FROM beatmaps WHERE cover_checked = 0")]
+    for bid in ids:
+        row = db.query_one(
+            "SELECT file_blob FROM beatmaps WHERE id = ?", (bid,))
+        blob = row["file_blob"] if row else None
+        cover = build_package_cover(blob) if blob else None
+        del blob, row
+        if cover:
+            db.execute(
+                "UPDATE beatmaps SET cover_blob = ?, cover_mime = ?,"
+                " cover_size = ?, cover_hash = ?, cover_checked = 1"
+                " WHERE id = ?",
+                (db.blob(cover["blob"]), cover["mime"], cover["size"],
+                 hashlib.sha256(cover["blob"]).hexdigest(), bid))
+        else:
+            db.execute(
+                "UPDATE beatmaps SET cover_blob = NULL, cover_mime = NULL,"
+                " cover_size = 0, cover_hash = NULL, cover_checked = 1"
+                " WHERE id = ?", (bid,))
+    return len(ids)
+
+
+def backfill_media(db):
+    """Boot backfills that inspect package blobs, run sequentially in
+    one background thread so two of them never hold large packages
+    (plus a decoded image) in memory at the same time."""
+    backfill_preview_clips(db)
+    backfill_covers(db)
+
+
 def backfill_file_hashes(db):
     """SHA-256 for rows stored before bulk-upload duplicate detection.
     Idempotent; each legacy row is hashed once."""
@@ -334,8 +388,8 @@ def create_app(config=None):
     backfill_audio_metadata(db)
     backfill_file_hashes(db)
     clip_thread = threading.Thread(
-        target=backfill_preview_clips, args=(db,), daemon=True,
-        name="preview-clip-backfill")
+        target=backfill_media, args=(db,), daemon=True,
+        name="media-backfill")
     clip_thread.start()
     app.extensions["preview_clip_thread"] = clip_thread
 
@@ -440,15 +494,17 @@ def create_app(config=None):
             # Pending upload parsed before previews existed.
             audio = find_package_audio(data)
         clip = build_preview_clip(data, audio, parsed["length_sec"])
+        cover_blob, cover_mime, cover_size, cover_hash = cover_columns(db, data)
         bid = db.insert(
             "INSERT INTO beatmaps (owner_id, mapper_name, title, artist, genre, category,"
             " tags, description, bpm, length_sec, file_name, file_blob, file_size,"
             " file_hash, content_type, has_audio, audio_name, audio_mime, audio_size,"
             " audio_checked, preview_blob, preview_size, preview_checked,"
+            " cover_blob, cover_mime, cover_size, cover_hash, cover_checked,"
             " external_url, seed_key, hidden, downloads,"
             " created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
-            " ?, ?, 1, NULL, NULL, 0, 0, ?, ?)",
+            " ?, ?, 1, ?, ?, ?, ?, 1, NULL, NULL, 0, 0, ?, ?)",
             (owner_id, mapper_name, title, artist, genre, category, tags,
              description, parsed["bpm"], parsed["length_sec"], file_name,
              db.blob(data), len(data),
@@ -460,6 +516,7 @@ def create_app(config=None):
              audio["size"] if audio else 0,
              db.blob(clip) if clip else None,
              len(clip) if clip else 0,
+             cover_blob, cover_mime, cover_size, cover_hash,
              now_iso(), now_iso()))
         for d in parsed["difficulties"]:
             db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
@@ -524,6 +581,7 @@ def create_app(config=None):
         """
         audio = parsed.get("audio")
         clip = build_preview_clip(data, audio, parsed["length_sec"])
+        cover_blob, cover_mime, cover_size, cover_hash = cover_columns(db, data)
         genre = parsed["genre"][:60] or existing["genre"]
         tags = merge_tags(parsed["tags"], shared_tags) or existing["tags"]
         db.execute(
@@ -533,6 +591,8 @@ def create_app(config=None):
             " content_type = ?, has_audio = ?, audio_name = ?,"
             " audio_mime = ?, audio_size = ?, audio_checked = 1,"
             " preview_blob = ?, preview_size = ?, preview_checked = 1,"
+            " cover_blob = ?, cover_mime = ?, cover_size = ?,"
+            " cover_hash = ?, cover_checked = 1,"
             " updated_at = ? WHERE id = ? AND owner_id = ?",
             (mapper_name, parsed["title"][:200] or "Untitled",
              parsed["artist"][:200], genre, category, tags,
@@ -545,6 +605,7 @@ def create_app(config=None):
              audio["size"] if audio else 0,
              db.blob(clip) if clip else None,
              len(clip) if clip else 0,
+             cover_blob, cover_mime, cover_size, cover_hash,
              now_iso(), existing["id"], owner_id))
         db.execute("DELETE FROM difficulties WHERE beatmap_id = ?",
                    (existing["id"],))
@@ -721,6 +782,32 @@ def create_app(config=None):
                              os.path.basename(name), False)
         # Private: a hidden map's preview must not sit in shared caches.
         resp.headers["Cache-Control"] = "private, max-age=3600"
+        return resp
+
+    @app.route("/beatmaps/<int:bid>/cover")
+    def beatmap_cover(bid):
+        """Serve the normalized background image extracted from the
+        package. 404 (gradient fallback in the UI) when the package
+        has no usable image or the boot backfill has not reached the
+        row yet. Same visibility rules as preview/download."""
+        bm = visible_or_404(db.query_one(
+            "SELECT id, owner_id, hidden, cover_blob, cover_mime,"
+            " cover_hash FROM beatmaps WHERE id = ?", (bid,)))
+        if not bm["cover_blob"]:
+            abort(404)
+        etag = bm["cover_hash"] or hashlib.sha256(
+            bytes(bm["cover_blob"])).hexdigest()
+        if request.headers.get("If-None-Match", "").strip('"') == etag:
+            resp = Response(status=304)
+        else:
+            resp = blob_response(bm["cover_blob"],
+                                 bm["cover_mime"] or "image/jpeg",
+                                 "cover.jpg", False)
+        resp.headers["ETag"] = f'"{etag}"'
+        # Private: a hidden map's cover must not sit in shared caches.
+        # The ?v=<hash> in template URLs makes long caching safe —
+        # a replaced cover gets a new URL.
+        resp.headers["Cache-Control"] = "private, max-age=86400, immutable"
         return resp
 
     # ---------- auth ----------
@@ -1066,11 +1153,15 @@ def create_app(config=None):
                 return render_template("replace.html", bm=bm)
             audio = parsed.get("audio")
             clip = build_preview_clip(data, audio, parsed["length_sec"])
+            cover_blob, cover_mime, cover_size, cover_hash = \
+                cover_columns(db, data)
             db.execute(
                 "UPDATE beatmaps SET file_name = ?, file_blob = ?, file_size = ?,"
                 " file_hash = ?, content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
                 " audio_name = ?, audio_mime = ?, audio_size = ?, audio_checked = 1,"
                 " preview_blob = ?, preview_size = ?, preview_checked = 1,"
+                " cover_blob = ?, cover_mime = ?, cover_size = ?,"
+                " cover_hash = ?, cover_checked = 1,"
                 " updated_at = ? WHERE id = ?",
                 (os.path.basename(file.filename), db.blob(data), len(data),
                  hashlib.sha256(data).hexdigest(),
@@ -1082,6 +1173,7 @@ def create_app(config=None):
                  audio["size"] if audio else 0,
                  db.blob(clip) if clip else None,
                  len(clip) if clip else 0,
+                 cover_blob, cover_mime, cover_size, cover_hash,
                  now_iso(), bid))
             db.execute("DELETE FROM difficulties WHERE beatmap_id = ?", (bid,))
             for d in parsed["difficulties"]:

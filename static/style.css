@@ -52,10 +52,15 @@ input,select,textarea{width:100%;padding:.6rem .8rem;border-radius:.6rem;border:
 .card{background:var(--panel);border:1px solid var(--border);border-radius:.9rem;overflow:hidden;
   display:flex;flex-direction:column}
 .card:hover{border-color:var(--accent2)}
-.cover{position:relative;display:flex;flex-direction:column;justify-content:flex-end;
+.cover{position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;
   min-height:130px;padding:.8rem;color:#fff;
   background:linear-gradient(135deg,hsl(var(--hue,280) 85% 45%),hsl(calc(var(--hue,280) + 70) 85% 30%))}
 .cover::before{content:"♪";position:absolute;right:.6rem;top:.2rem;font-size:3.2rem;opacity:.25}
+.cover-img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 30%}
+.cover.has-cover::before{content:none}
+.cover.has-cover::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(180deg,transparent 35%,rgba(5,3,18,.72) 100%)}
+.cover-title,.cover-artist,.cover .badge{z-index:1}
 .cover-title{font-weight:800;font-size:1.25rem;text-shadow:0 2px 8px rgba(0,0,0,.5)}
 .cover-title.big{font-size:2.2rem}
 .cover-artist{opacity:.9;text-shadow:0 1px 6px rgba(0,0,0,.5)}
@@ -75,7 +80,8 @@ input,select,textarea{width:100%;padding:.6rem .8rem;border-radius:.6rem;border:
   border:1px dashed var(--border);border-radius:.9rem}
 .how{margin-top:2.5rem;background:var(--panel);border:1px solid var(--border);
   border-radius:.9rem;padding:1.2rem 1.5rem}
-.detail-head{min-height:190px;border-radius:.9rem;margin-top:1rem}
+.detail-head{min-height:190px;border-radius:.9rem;margin-top:1rem;overflow:hidden}
+.detail-head.has-cover{min-height:260px}
 .detail-grid{display:grid;grid-template-columns:1fr 300px;gap:1.5rem;margin-top:1rem}
 @media(max-width:760px){.detail-grid{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:.9rem;padding:1rem;height:fit-content}

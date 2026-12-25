@@ -126,6 +126,11 @@ class DB:
                 preview_blob {blob},
                 preview_size INTEGER NOT NULL DEFAULT 0,
                 preview_checked INTEGER NOT NULL DEFAULT 0,
+                cover_blob {blob},
+                cover_mime TEXT,
+                cover_size INTEGER NOT NULL DEFAULT 0,
+                cover_hash TEXT,
+                cover_checked INTEGER NOT NULL DEFAULT 0,
                 external_url TEXT,
                 seed_key TEXT UNIQUE,
                 hidden INTEGER NOT NULL DEFAULT 0,
@@ -196,6 +201,15 @@ class DB:
             "preview_blob": "{blob}",
             "preview_size": "INTEGER NOT NULL DEFAULT 0",
             "preview_checked": "INTEGER NOT NULL DEFAULT 0",
+            # Normalized background/cover image extracted from the
+            # package (see parsing.build_package_cover). cover_hash
+            # is the SHA-256 of the stored cover: ETag + cache-bust.
+            # cover_checked=0 rows are backfilled on boot.
+            "cover_blob": "{blob}",
+            "cover_mime": "TEXT",
+            "cover_size": "INTEGER NOT NULL DEFAULT 0",
+            "cover_hash": "TEXT",
+            "cover_checked": "INTEGER NOT NULL DEFAULT 0",
             # SHA-256 of the stored package; bulk-upload duplicate
             # detection. NULL on legacy rows until boot backfill.
             "file_hash": "TEXT",
