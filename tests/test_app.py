@@ -241,6 +241,62 @@ def test_starter_listings_cleaned_on_boot(app, tmp_path):
         assert db2.query_one("SELECT COUNT(*) AS n FROM reports")["n"] == 0
 
 
+def test_example_listings_cleaned_on_boot(app, tmp_path):
+    """The 6 human example sets are deleted on boot (with children);
+    Cliftan maps of the same songs and other uploads survive; a second
+    boot is a no-op."""
+    db = app.extensions["db"]
+    insert = ("INSERT INTO beatmaps (mapper_name, title, artist, category,"
+              " created_at, updated_at) VALUES (?, ?, ?, 'K-Pop',"
+              " '2026-12-24', '2026-12-24')")
+    examples = [
+        ("Ilham", "Secret Story of the Swan", "IZ*ONE"),
+        ("Sani_", "Oh Mymy : 7s", "TWS"),               # spacing variant
+        ("Miaurichesu", "Supernova (Cut Ver.)", "aespa"),
+        ("Pyra-san", "SHEESH", "BABYMONSTER"),
+        ("[ A v a l o n ]", "STYLE", "Hearts2Hearts"),
+        ("fvrex", "I AM", "IVE"),
+    ]
+    example_ids = [db.insert(insert, row) for row in examples]
+    uid = db.insert(
+        "INSERT INTO users (username, username_lower, password_hash, created_at)"
+        " VALUES ('fan2', 'fan2', 'x', '2026-12-24')")
+    for bid in example_ids:
+        db.execute("INSERT INTO difficulties (beatmap_id, name, keys)"
+                   " VALUES (?, 'Hard', 4)", (bid,))
+    db.execute("INSERT INTO favourites (user_id, beatmap_id, created_at)"
+               " VALUES (?, ?, '2026-12-24')", (uid, example_ids[0]))
+    db.execute("INSERT INTO reports (beatmap_id, reporter_id, reason, created_at)"
+               " VALUES (?, ?, 'test', '2026-12-24')", (example_ids[0], uid))
+    keep_ids = [
+        db.insert(insert, ("Cliftan", "I AM", "IVE")),       # same song, his map
+        db.insert(insert, ("Cliftan", "STYLE", "Hearts2Hearts")),
+        db.insert(insert, ("someone", "I AM", "IVE")),       # same song, other mapper
+        db.insert(insert, ("Cliftan", "HEADACHE", "izna")),
+    ]
+
+    for _ in range(2):  # second boot proves idempotence
+        app2 = create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                           "SQLITE_PATH": str(tmp_path / "test.db"),
+                           "ADMIN_USERNAME": "Cliftan"})
+        client2 = app2.test_client()
+        for bid in example_ids:
+            assert client2.get(f"/beatmaps/{bid}").status_code == 404
+        for bid in keep_ids:
+            assert client2.get(f"/beatmaps/{bid}").status_code == 200
+        db2 = app2.extensions["db"]
+        assert db2.query_one(
+            "SELECT COUNT(*) AS n FROM beatmaps"
+            " WHERE mapper_name != 'Cliftan'")["n"] == 1  # only 'someone'
+        for table in ("difficulties", "favourites", "reports"):
+            assert db2.query_one(
+                f"SELECT COUNT(*) AS n FROM {table} t"
+                " LEFT JOIN beatmaps b ON b.id = t.beatmap_id"
+                " WHERE b.id IS NULL")[ "n"] == 0
+        assert db2.query_one("SELECT COUNT(*) AS n FROM favourites")["n"] == 0
+        assert db2.query_one("SELECT COUNT(*) AS n FROM reports")["n"] == 0
+
+
 def test_seed_download_increments(client, app):
     db = app.extensions["db"]
     bm = db.query_one("SELECT * FROM beatmaps WHERE seed_key LIKE 'starter-%' LIMIT 1")

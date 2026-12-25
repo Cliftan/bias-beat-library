@@ -9,9 +9,14 @@ SEED_STARTER_CATALOG=1 to opt back into seeding them.
 The library previously also seeded the game's built-in tutorials and
 original stages as "in game" listings. Those were removed earlier;
 cleanup_ingame_listings() deletes any such legacy rows on boot.
+
+cleanup_example_listings() deletes the 6 human osu!mania example sets
+the owner uploaded for reference and later asked to remove, keeping
+only maps credited to Cliftan.
 """
 import glob
 import os
+import re
 from datetime import datetime, timezone
 
 from parsing import build_biasbeatset, parse_biasbeat
@@ -41,14 +46,9 @@ STARTER_SEED_KEYS = (
 )
 
 
-def _delete_by_seed_keys(db, seed_keys):
-    marks = ", ".join("?" for _ in seed_keys)
-    rows = db.query(
-        f"SELECT id FROM beatmaps WHERE seed_key IN ({marks})",
-        seed_keys)
-    if not rows:
+def _delete_ids(db, ids):
+    if not ids:
         return 0
-    ids = [r["id"] for r in rows]
     id_marks = ", ".join("?" for _ in ids)
     # Delete children explicitly rather than relying on FK cascade
     # (SQLite only cascades when foreign_keys pragma is on).
@@ -56,6 +56,52 @@ def _delete_by_seed_keys(db, seed_keys):
         db.execute(f"DELETE FROM {table} WHERE beatmap_id IN ({id_marks})", ids)
     db.execute(f"DELETE FROM beatmaps WHERE id IN ({id_marks})", ids)
     return len(ids)
+
+
+def _delete_by_seed_keys(db, seed_keys):
+    marks = ", ".join("?" for _ in seed_keys)
+    rows = db.query(
+        f"SELECT id FROM beatmaps WHERE seed_key IN ({marks})",
+        seed_keys)
+    return _delete_ids(db, [r["id"] for r in rows])
+
+
+# The 6 human osu!mania example sets (title, artist, mapper) the owner
+# asked to remove so the catalog only carries his own maps. Matching is
+# on the normalized triple (see _normalize), so spacing/punctuation
+# variants like "Oh Mymy : 7s" vs "Oh Mymy: 7s" or "[ A v a l o n ]"
+# still match, while a Cliftan-credited map of the same song can never
+# match: the mapper must equal the example mapper, and Cliftan rows are
+# excluded outright as a second guard.
+REMOVED_EXAMPLE_LISTINGS = (
+    ("Secret Story of the Swan", "IZ*ONE", "Ilham"),
+    ("Oh Mymy: 7s", "TWS", "Sani_"),
+    ("Supernova (Cut Ver.)", "aespa", "Miaurichesu"),
+    ("SHEESH", "BABYMONSTER", "Pyra-san"),
+    ("STYLE", "Hearts2Hearts", "[ A v a l o n ]"),
+    ("I AM", "IVE", "fvrex"),
+)
+
+
+def _normalize(value):
+    """Lowercase alphanumeric-only form for tolerant exact matching."""
+    return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+
+
+def cleanup_example_listings(db):
+    """Delete the 6 human example listings. Idempotent; safe every boot.
+
+    Only rows whose normalized (title, artist, mapper) exactly match an
+    entry in REMOVED_EXAMPLE_LISTINGS are deleted, and rows credited to
+    Cliftan are never touched."""
+    targets = {(_normalize(t), _normalize(a), _normalize(m))
+               for t, a, m in REMOVED_EXAMPLE_LISTINGS}
+    rows = db.query("SELECT id, title, artist, mapper_name FROM beatmaps")
+    ids = [r["id"] for r in rows
+           if _normalize(r["mapper_name"]) != "cliftan"
+           and (_normalize(r["title"]), _normalize(r["artist"]),
+                _normalize(r["mapper_name"])) in targets]
+    return _delete_ids(db, ids)
 
 
 def cleanup_ingame_listings(db):
@@ -117,6 +163,7 @@ def seed_catalog(db, include_starters=None):
     catalog stays clean for fresh user uploads.
     """
     cleanup_ingame_listings(db)
+    cleanup_example_listings(db)
     if include_starters is None:
         include_starters = starter_seeding_enabled()
     if not include_starters:
