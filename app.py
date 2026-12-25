@@ -392,11 +392,16 @@ def create_app(config=None):
         return render_template("detail.html", bm=bm, is_fav=is_fav)
 
     def blob_response(data, mimetype, download_name, as_attachment):
-        """Serve package/audio bytes without copying them.
+        """Serve package/audio bytes in bounded chunks.
 
-        Chunks are memoryview slices of the one bytes object fetched
-        from the DB; send_file(BytesIO(bytes(blob))) held three
-        copies. Single-range requests (preview seeking) supported.
+        Each chunk is a 256 KB bytes slice of the one object fetched
+        from the DB (transient copy per chunk, freed as it is sent);
+        send_file(BytesIO(bytes(blob))) held three full copies.
+        Chunks MUST be bytes: yielding memoryview slices passed the
+        Flask test client but gunicorn raises TypeError ("<memory>
+        is not a byte") mid-response, which Render's proxy surfaced
+        as a 502 on every download/preview body (HEAD still worked).
+        Single-range requests (preview seeking) supported.
         """
         total = len(data)
         start, end, status = 0, total - 1, 200
@@ -415,13 +420,14 @@ def create_app(config=None):
                 return resp
             end = min(end, total - 1)
             status = 206
-        view = memoryview(data)
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
 
         def chunks():
             pos = start
             while pos <= end:
                 nxt = min(pos + 256 * 1024, end + 1)
-                yield view[pos:nxt]
+                yield bytes(data[pos:nxt])
                 pos = nxt
 
         resp = Response(chunks(), status=status, mimetype=mimetype)

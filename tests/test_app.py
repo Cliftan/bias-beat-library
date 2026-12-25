@@ -410,6 +410,39 @@ def test_preview_for_package_with_audio(client, app):
     assert resp.headers["Content-Range"] == f"bytes 0-99/{len(wav)}"
 
 
+def test_download_preview_chunks_are_bytes(client, app):
+    """Regression: blob_response yielded memoryview slices. The test
+    client tolerates those, but gunicorn raises TypeError mid-body
+    ("<memory> is not a byte") and Render's proxy returned 502 for
+    every download/preview GET (HEAD, with no body, still worked).
+    Assert the raw response iterator yields only bytes, across full,
+    ranged, suffix, and unsatisfiable requests."""
+    register(client)
+    wav = make_wav()
+    package = make_biasbeatset_with_audio(wav)
+    bid = upload_and_publish(client, package, "chunks.biasbeatset")
+    for url, headers, status, expected in [
+        (f"/beatmaps/{bid}/download", {}, 200, package),
+        (f"/beatmaps/{bid}/download", {"Range": "bytes=0-1023"}, 206,
+         package[:1024]),
+        (f"/beatmaps/{bid}/download", {"Range": "bytes=-64"}, 206,
+         package[-64:]),
+        (f"/beatmaps/{bid}/preview", {}, 200, wav),
+        (f"/beatmaps/{bid}/preview", {"Range": "bytes=10-"}, 206, wav[10:]),
+    ]:
+        resp = client.get(url, headers=headers, buffered=False)
+        assert resp.status_code == status
+        chunks = list(resp.response)
+        assert chunks and all(isinstance(c, bytes) for c in chunks), \
+            [type(c) for c in chunks]
+        assert b"".join(chunks) == expected
+        assert int(resp.headers["Content-Length"]) == len(expected)
+    resp = client.get(f"/beatmaps/{bid}/download",
+                      headers={"Range": f"bytes={len(package) + 10}-"})
+    assert resp.status_code == 416
+    assert resp.headers["Content-Range"] == f"bytes */{len(package)}"
+
+
 def test_no_preview_for_charts_only(client, app):
     # Seeded starter sets are charts-only: no button, preview 404s.
     db = app.extensions["db"]
