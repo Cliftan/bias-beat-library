@@ -18,6 +18,11 @@ wipe_all_listings_once() is a ONE-TIME full catalog wipe (owner asked
 to delete everything and re-upload fresh). It is gated by a persistent
 app_meta marker so it can never run again on later boots/deploys and
 delete the re-uploaded catalog. User accounts are preserved.
+
+delete_lit_pop_short_once() is a ONE-TIME deletion of the owner's
+tripleS – Lit Pop (Short Ver.) listing (chart issue; he re-uploads a
+fixed short version himself). Also marker-gated, so the re-upload
+with the same title/artist/mapper can never be deleted by later boots.
 """
 import glob
 import os
@@ -143,6 +148,46 @@ def wipe_all_listings_once(db):
     return deleted
 
 
+# Marker key for the one-time deletion of the Lit Pop (Short Ver.)
+# listing requested 2026-12-24 ("just the short ver seems off" — delete
+# it from the library; full version stays, fixed short re-uploaded by
+# the owner afterwards).
+DELETE_LIT_POP_SHORT_MARKER = "delete_lit_pop_short_2026_12_24"
+
+# Exact (title, artist, mapper) of the listing to delete once. The
+# normalized title "litpopshortver" cannot match the full version's
+# "litpop", nor other tripleS maps (Girls Never Die, Baby Flower).
+LIT_POP_SHORT_LISTING = ("Lit Pop (Short Ver.)", "tripleS", "Cliftan")
+
+
+def delete_lit_pop_short_once(db):
+    """Delete the Lit Pop (Short Ver.) listing exactly once.
+
+    First boot after deploy: delete rows whose normalized
+    (title, artist, mapper) exactly match LIT_POP_SHORT_LISTING
+    (children included), then record the app_meta marker. Later boots
+    see the marker and no-op, so the owner's fixed re-upload of the
+    short version — same title/artist/mapper — survives restarts and
+    deploys. Marker written after the delete, like the full wipe, so
+    a mid-delete crash simply re-runs on next boot. Returns listings
+    deleted (0 when the marker was already present)."""
+    db.execute("CREATE TABLE IF NOT EXISTS app_meta"
+               " (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    done = db.query_one("SELECT value FROM app_meta WHERE key = ?",
+                        (DELETE_LIT_POP_SHORT_MARKER,))
+    if done:
+        return 0
+    target = tuple(_normalize(v) for v in LIT_POP_SHORT_LISTING)
+    rows = db.query("SELECT id, title, artist, mapper_name FROM beatmaps")
+    ids = [r["id"] for r in rows
+           if (_normalize(r["title"]), _normalize(r["artist"]),
+               _normalize(r["mapper_name"])) == target]
+    deleted = _delete_ids(db, ids)
+    db.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)",
+               (DELETE_LIT_POP_SHORT_MARKER, _now()))
+    return deleted
+
+
 def cleanup_ingame_listings(db):
     """Delete legacy seeded in-game listings. Idempotent; safe every boot."""
     return _delete_by_seed_keys(db, REMOVED_INGAME_SEED_KEYS)
@@ -206,6 +251,9 @@ def seed_catalog(db, include_starters=None):
     # One-time full wipe (marker-gated; no-op after first run). Runs
     # before the starter-seeding branch so an opt-in seed still works.
     wipe_all_listings_once(db)
+    # One-time Lit Pop (Short Ver.) deletion (marker-gated; no-op
+    # after first run, so the fixed re-upload is never touched).
+    delete_lit_pop_short_once(db)
     if include_starters is None:
         include_starters = starter_seeding_enabled()
     if not include_starters:

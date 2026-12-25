@@ -370,6 +370,75 @@ def test_wipe_all_listings_once_on_boot(app, tmp_path):
         assert db3.query_one("SELECT COUNT(*) AS n FROM users")["n"] == 2
 
 
+def test_delete_lit_pop_short_once_on_boot(app, tmp_path):
+    """One-time Lit Pop (Short Ver.) deletion: first boot with no
+    marker deletes only the exact (title, artist, mapper) listing +
+    children; full Lit Pop and other tripleS maps stay; the owner's
+    fixed re-upload (same title/artist/mapper) survives later boots."""
+    db = app.extensions["db"]
+    # Simulate the pre-deletion production DB: listings exist, no
+    # marker yet (the fixture boot already wrote one; remove it).
+    db.execute("DELETE FROM app_meta"
+               " WHERE key = 'delete_lit_pop_short_2026_12_24'")
+    insert = ("INSERT INTO beatmaps (mapper_name, title, artist, category,"
+              " created_at, updated_at) VALUES (?, ?, ?, 'K-Pop',"
+              " '2026-12-24', '2026-12-24')")
+    short_id = db.insert(insert, ("Cliftan", "Lit Pop (Short Ver.)", "tripleS"))
+    keep_ids = [
+        db.insert(insert, ("Cliftan", "Lit Pop", "tripleS")),  # full version
+        db.insert(insert, ("Cliftan", "Girls Never Die", "tripleS")),
+        db.insert(insert, ("Cliftan", "Baby Flower", "tripleS")),
+        # Same title, different mapper/artist: must not match.
+        db.insert(insert, ("someone", "Lit Pop (Short Ver.)", "tripleS")),
+        db.insert(insert, ("Cliftan", "Lit Pop (Short Ver.)", "Other Artist")),
+    ]
+    uid = db.insert(
+        "INSERT INTO users (username, username_lower, password_hash, created_at)"
+        " VALUES ('fan4', 'fan4', 'x', '2026-12-24')")
+    db.execute("INSERT INTO difficulties (beatmap_id, name, keys)"
+               " VALUES (?, 'Debut', 4)", (short_id,))
+    db.execute("INSERT INTO favourites (user_id, beatmap_id, created_at)"
+               " VALUES (?, ?, '2026-12-24')", (uid, short_id))
+    db.execute("INSERT INTO reports (beatmap_id, reporter_id, reason, created_at)"
+               " VALUES (?, ?, 'test', '2026-12-24')", (short_id, uid))
+
+    def reboot():
+        return create_app({"TESTING": True, "SECRET_KEY": "test-secret",
+                           "SQLITE_PATH": str(tmp_path / "test.db"),
+                           "ADMIN_USERNAME": "Cliftan"})
+
+    app2 = reboot()  # one-time deletion runs here
+    client2 = app2.test_client()
+    assert client2.get(f"/beatmaps/{short_id}").status_code == 404
+    for bid in keep_ids:
+        assert client2.get(f"/beatmaps/{bid}").status_code == 200
+    db2 = app2.extensions["db"]
+    for table in ("difficulties", "favourites", "reports"):
+        assert db2.query_one(
+            f"SELECT COUNT(*) AS n FROM {table} t"
+            " LEFT JOIN beatmaps b ON b.id = t.beatmap_id"
+            " WHERE b.id IS NULL")["n"] == 0, table
+    assert db2.query_one(
+        "SELECT value FROM app_meta"
+        " WHERE key = 'delete_lit_pop_short_2026_12_24'") is not None
+
+    # Owner re-uploads the fixed short version (same title/artist/
+    # mapper); subsequent boots/deploys must not delete it.
+    new_id = db2.insert(insert, ("Cliftan", "Lit Pop (Short Ver.)", "tripleS"))
+    db2.execute("INSERT INTO difficulties (beatmap_id, name, keys)"
+                " VALUES (?, 'Spotlight', 4)", (new_id,))
+    for _ in range(2):
+        app3 = reboot()
+        client3 = app3.test_client()
+        assert client3.get(f"/beatmaps/{new_id}").status_code == 200
+        for bid in keep_ids:
+            assert client3.get(f"/beatmaps/{bid}").status_code == 200
+        db3 = app3.extensions["db"]
+        assert db3.query_one(
+            "SELECT COUNT(*) AS n FROM beatmaps WHERE title = 'Lit Pop'"
+            " AND artist = 'tripleS' AND mapper_name = 'Cliftan'")["n"] == 1
+
+
 def test_seed_download_increments(client, app):
     db = app.extensions["db"]
     bm = db.query_one("SELECT * FROM beatmaps WHERE seed_key LIKE 'starter-%' LIMIT 1")
