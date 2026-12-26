@@ -1,6 +1,6 @@
 # Bias Beat Beatmap Library 💜
 
-The osu!-style beatmap library website for [Bias Beat](https://github.com/Cliftan/bias-beat),
+The Photocard Stage beatmap library website (matching the game's v1.7 design: photocard binder cards, Daily Spotlight hero, fanchant ticker, lightstick-ocean footer) for [Bias Beat](https://github.com/Cliftan/bias-beat),
 Clifton's K-pop rhythm game. Browse and search beatmaps, download them straight into the
 game, create an account, and upload your own charts.
 
@@ -96,7 +96,7 @@ SECRET_KEY=dev ADMIN_USERNAME=Cliftan python app.py
 Without `DATABASE_URL` it uses a local `biasbeat.db` SQLite file. The catalog
 starts empty unless `SEED_STARTER_CATALOG=1` is set.
 
-Tests (59 tests: catalog, accounts, uploads/bulk/replace, previews, covers,
+Tests (64 tests: catalog, accounts, uploads/bulk/replace, previews, covers,
 moderation, download-game resolution):
 
 ```bash

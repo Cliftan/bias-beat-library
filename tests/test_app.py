@@ -1720,3 +1720,15 @@ def test_rating_backfill_once(client, app):
     db.execute("UPDATE difficulties SET star_rating = 9.99"
                " WHERE beatmap_id = ?", (bid,))
     assert backfill_ratings_once(db) == 0
+
+
+def test_photocard_stage_home_and_detail(client):
+    html = client.get("/").data.decode()
+    assert "Daily Spotlight" in html
+    assert "Photocard binder" in html
+    assert "fanchant" in html
+    assert "Bias Pick" in html
+    # Spotlight hero hides while searching so results stay clean.
+    html = client.get("/?q=dynamite").data.decode()
+    assert "Daily Spotlight" not in html
+    assert "Dynamite" in html

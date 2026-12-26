@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Bias Beat Beatmap Library{% endblock %}</title>
 <meta name="description" content="Browse, download and share beatmaps for Bias Beat, the K-pop rhythm game.">
-<meta name="theme-color" content="#0d0a1a">
+<meta name="theme-color" content="#160a24">
 <meta property="og:site_name" content="Bias Beat Library">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Bias Beat Beatmap Library">
@@ -19,27 +19,36 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
+<div class="stage-beams" aria-hidden="true"></div>
 <header class="nav">
   <a class="logo" href="{{ url_for('index') }}"><img class="logo-icon" src="{{ url_for('static', filename='icons/icon.svg') }}" alt="" width="34" height="34">Bias&nbsp;Beat&nbsp;<span>Library</span></a>
-  <nav>
-    <a href="{{ url_for('index') }}">Beatmaps</a>
-    <a href="{{ release_url }}" rel="noopener">Download Game</a>
-    <a href="https://github.com/Cliftan/bias-beat" rel="noopener">GitHub</a>
+  <nav class="pill-nav" aria-label="Main">
+    <a class="pill-link active" href="{{ url_for('index') }}">Stage</a>
+    <a class="pill-link" href="{{ release_url }}" rel="noopener">Download Game</a>
+    <a class="pill-link" href="https://github.com/Cliftan/bias-beat" rel="noopener">GitHub</a>
     {% if current_user %}
-      <a class="btn small" href="{{ url_for('upload') }}">⬆ Upload</a>
-      <a href="{{ url_for('profile', username=current_user.username) }}">{{ current_user.username }}</a>
-      <a href="{{ url_for('account') }}">My maps</a>
-      {% if current_user.is_admin %}<a href="{{ url_for('admin') }}">Admin</a>{% endif %}
+      <a class="pill-link upload-link" href="{{ url_for('upload') }}">⬆ Upload</a>
+      <a class="pill-link" href="{{ url_for('profile', username=current_user.username) }}">{{ current_user.username }}</a>
+      <a class="pill-link" href="{{ url_for('account') }}">My maps</a>
+      {% if current_user.is_admin %}<a class="pill-link" href="{{ url_for('admin') }}">Admin</a>{% endif %}
       <form method="post" action="{{ url_for('logout') }}" class="inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button class="linkbtn" type="submit">Log out</button>
+        <button class="pill-link linkbtn" type="submit">Log out</button>
       </form>
     {% else %}
-      <a href="{{ url_for('login') }}">Log in</a>
-      <a class="btn small" href="{{ url_for('register') }}">Sign up</a>
+      <a class="pill-link" href="{{ url_for('login') }}">Log in</a>
+      <a class="pill-link upload-link" href="{{ url_for('register') }}">Sign up</a>
     {% endif %}
   </nav>
 </header>
+
+<div class="fanchant" aria-hidden="true">
+  <span class="fanchant-label">Fanchant</span>
+  <div class="fanchant-viewport"><div class="fanchant-track">
+    <span>BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! · BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! ·&nbsp;</span>
+    <span>BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! · BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! ·&nbsp;</span>
+  </div></div>
+</div>
 
 {% with messages = get_flashed_messages(with_categories=true) %}
   {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
@@ -48,6 +57,7 @@
 <main>{% block content %}{% endblock %}</main>
 
 <footer>
+  <div class="ocean" aria-hidden="true"></div>
   <p>Bias Beat Beatmap Library · <a href="{{ url_for('terms') }}">Upload rules &amp; copyright</a> ·
      <a href="https://github.com/Cliftan/bias-beat-library" rel="noopener">Source</a> ·
      <a href="{{ release_url }}" rel="noopener">Get the game</a></p>

@@ -1,10 +1,10 @@
-<article class="card">
-  <a class="cover{{ ' has-cover' if bm.cover_size }}" href="{{ url_for('beatmap_detail', bid=bm.id) }}"
-     style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+<article class="card photocard" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+  <a class="cover{{ ' has-cover' if bm.cover_size }}" href="{{ url_for('beatmap_detail', bid=bm.id) }}">
     {% if bm.cover_size %}<img class="cover-img" loading="lazy" alt=""
       src="{{ url_for('beatmap_cover', bid=bm.id) }}{% if bm.cover_hash %}?v={{ bm.cover_hash[:12] }}{% endif %}">{% endif %}
     <span class="cover-title">{{ bm.title }}</span>
     <span class="cover-artist">{{ bm.artist }}</span>
+    {% if spotlight is defined and spotlight and bm.id == spotlight.id %}<span class="badge bias-pick">♥ Bias Pick</span>{% endif %}
     {% if bm.hidden %}<span class="badge danger">Hidden</span>{% endif %}
   </a>
   <div class="card-body">
@@ -16,7 +16,7 @@
       {% if bm.length_sec %} · {{ fmt_length(bm.length_sec) }}{% endif %}</p>
     <p class="chips">
       {% for d in bm.difficulties %}
-        <span class="chip">{{ d.name }} {{ d.key_count }}K{% if d.star_rating %} ★{{ '%.2f'|format(d.star_rating) }}{% endif %}</span>
+        <span class="chip diff-{{ d.name|lower }}">{{ d.name }} {{ d.key_count }}K{% if d.star_rating %} ★{{ '%.2f'|format(d.star_rating) }}{% endif %}</span>
       {% endfor %}
     </p>
     <p class="stats">⬇ {{ bm.downloads }} · ♥ {{ bm.fav_count }}</p>

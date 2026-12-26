@@ -1,16 +1,55 @@
 {% extends "base.html" %}
 {% block content %}
-<section class="hero">
-  <div class="highway" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
-  <h1>Find your next stage.</h1>
-  <p>Beatmaps for <strong>Bias Beat</strong> — the K-pop rhythm game. Download a map,
-     double-click it, and it imports straight into the game.</p>
+<section class="hero{% if spotlight %} has-spotlight{% endif %}"
+  {% if spotlight %}style="--hue: {{ cover_hue(spotlight.title, spotlight.artist) }}"{% endif %}>
+  {% if spotlight %}
+  <a class="hero-card photocard-hero" href="{{ url_for('beatmap_detail', bid=spotlight.id) }}">
+    <span class="hero-photo cover{{ ' has-cover' if spotlight.cover_size }}">
+      {% if spotlight.cover_size %}<img class="cover-img" alt=""
+        src="{{ url_for('beatmap_cover', bid=spotlight.id) }}{% if spotlight.cover_hash %}?v={{ spotlight.cover_hash[:12] }}{% endif %}">{% endif %}
+      <span class="cover-title">{{ spotlight.title }}</span>
+      <span class="cover-artist">{{ spotlight.artist }}</span>
+    </span>
+    <span class="hero-caption">
+      <strong>{{ spotlight.title }}</strong>
+      <span>{{ spotlight.artist }} · photocard</span>
+      <span class="badge bias-pick">♥ Bias Pick</span>
+    </span>
+  </a>
+  <div class="hero-copy">
+    <p class="eyebrow">★ Daily Spotlight · Now on stage</p>
+    <h1>{{ spotlight.title }}</h1>
+    <p class="hero-artist">{{ spotlight.artist }} · mapped by {{ spotlight.mapper_name }}</p>
+    <p class="chips">
+      {% for d in spotlight.difficulties %}
+        <span class="chip diff-{{ d.name|lower }}">{{ d.name }} {{ d.key_count }}K{% if d.star_rating %} ★{{ '%.2f'|format(d.star_rating) }}{% endif %}</span>
+      {% endfor %}
+    </p>
+    <p class="hero-actions">
+      <a class="btn play-btn" href="{{ url_for('beatmap_detail', bid=spotlight.id) }}">♥ View stage</a>
+      <a class="btn ghost" href="{{ release_url }}" rel="noopener">Download the game</a>
+    </p>
+    {% if spotlight.has_audio %}{% set bm = spotlight %}{% include "_preview.html" %}{% endif %}
+  </div>
+  {% else %}
+  <div class="hero-copy centered">
+    <p class="eyebrow">Photocard binder</p>
+    <h1>Find your next stage.</h1>
+    <p>Beatmaps for <strong>Bias Beat</strong> — the K-pop rhythm game. Download a map,
+       double-click it, and it imports straight into the game.</p>
+  </div>
+  {% endif %}
+</section>
+
+<section class="binder-head">
+  <div>
+    <h2>Photocard binder</h2>
+    <p class="muted">{{ stats.maps }} beatmap sets · {{ stats.downloads }} downloads</p>
+  </div>
   <form class="search" method="get" action="{{ url_for('index') }}">
     <input type="search" name="q" value="{{ q }}" placeholder="Search title, artist, mapper, tags…" aria-label="Search beatmaps">
     <button class="btn" type="submit">Search</button>
   </form>
-  <p class="muted">{{ stats.maps }} beatmap sets · {{ stats.downloads }} downloads ·
-     <a href="{{ release_url }}" rel="noopener">Download the game</a></p>
 </section>
 
 <form class="filters" method="get" action="{{ url_for('index') }}">

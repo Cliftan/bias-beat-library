@@ -1,32 +1,44 @@
 {% extends "base.html" %}
 {% block title %}{{ bm.artist }} – {{ bm.title }} · Bias Beat Library{% endblock %}
 {% block content %}
-<section class="detail-head cover{{ ' has-cover' if bm.cover_size }}" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
-  {% if bm.cover_size %}<img class="cover-img" alt=""
-    src="{{ url_for('beatmap_cover', bid=bm.id) }}{% if bm.cover_hash %}?v={{ bm.cover_hash[:12] }}{% endif %}">{% endif %}
-  <span class="cover-title big">{{ bm.title }}</span>
-  <span class="cover-artist">{{ bm.artist }}</span>
-  {% if bm.hidden %}<span class="badge danger">Hidden by moderation</span>{% endif %}
-</section>
+<section class="detail-stage" style="--hue: {{ cover_hue(bm.title, bm.artist) }}">
+  <div class="photocard-hero detail-card">
+    <div class="hero-photo cover{{ ' has-cover' if bm.cover_size }}">
+      {% if bm.cover_size %}<img class="cover-img" alt=""
+        src="{{ url_for('beatmap_cover', bid=bm.id) }}{% if bm.cover_hash %}?v={{ bm.cover_hash[:12] }}{% endif %}">{% endif %}
+      <span class="cover-title big">{{ bm.title }}</span>
+      <span class="cover-artist">{{ bm.artist }}</span>
+      {% if bm.hidden %}<span class="badge danger">Hidden by moderation</span>{% endif %}
+    </div>
+    <div class="hero-caption">
+      <strong>{{ bm.title }}</strong>
+      <span>{{ bm.artist }} · photocard</span>
+      <span class="badge bias-pick">♥ Bias Pick</span>
+    </div>
+  </div>
 
-<div class="detail-grid">
-  <div>
+  <div class="detail-main">
+    <p class="eyebrow">Now on stage</p>
     <h1>{{ bm.title }}</h1>
     <p class="artist">{{ bm.artist }} · mapped by
       {% if bm.owner_id %}<a href="{{ url_for('profile', username=bm.mapper_name) }}">{{ bm.mapper_name }}</a>
       {% else %}{{ bm.mapper_name }}{% endif %}</p>
     {% if bm.description %}<p>{{ bm.description }}</p>{% endif %}
     <h2>Difficulties</h2>
-    <table class="diffs">
-      <tr><th>Difficulty</th><th>Mode</th><th>Rating</th><th>Notes</th></tr>
+    <div class="diff-rows">
       {% for d in bm.difficulties %}
-      <tr><td>{{ d.name }}</td><td>{{ d.key_count }}K</td>
-          <td>{% if d.star_rating %}★ {{ '%.2f'|format(d.star_rating) }}{% else %}—{% endif %}</td>
-          <td>{{ d.note_count or '—' }}</td></tr>
+      <div class="diff-row diff-{{ d.name|lower }}">
+        <span class="diff-note" aria-hidden="true">♪</span>
+        <span class="diff-name">{{ d.name }}</span>
+        <span class="chip">{{ d.key_count }}K</span>
+        <span class="diff-star">{% if d.star_rating %}★ {{ '%.2f'|format(d.star_rating) }}{% else %}—{% endif %}</span>
+        <span class="diff-notes">{{ d.note_count or '—' }} notes</span>
+      </div>
       {% endfor %}
-    </table>
+    </div>
     {% if bm.tags %}<p class="muted">Tags: {{ bm.tags }}</p>{% endif %}
   </div>
+
   <aside class="panel">
     <dl>
       <dt>Category</dt><dd>{{ bm.category }}</dd>
@@ -41,7 +53,7 @@
       {% set preview_class = "block" %}{% include "_preview.html" %}
     {% endif %}
     {% if bm.file_name %}
-      <a class="btn block" href="{{ url_for('beatmap_download', bid=bm.id) }}">⬇ Download beatmap</a>
+      <a class="btn block play-btn" href="{{ url_for('beatmap_download', bid=bm.id) }}">⬇ Download beatmap</a>
       <p class="muted small">{{ bm.file_name }} · {{ (bm.file_size / 1024)|round|int }} KB<br>
       Double-click the file or drag it into Bias Beat to import.</p>
     {% endif %}
@@ -72,5 +84,5 @@
       </form>
     {% endif %}
   </aside>
-</div>
+</section>
 {% endblock %}

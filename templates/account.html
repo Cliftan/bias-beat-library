@@ -1,5 +1,5 @@
 {% extends "base.html" %}{% block title %}My maps · Bias Beat Library{% endblock %}
-{% block content %}<h1>My maps</h1>
+{% block content %}<p class="eyebrow">Backstage</p><h1>My maps</h1>
 <p><a class="btn" href="{{ url_for('upload') }}">⬆ Upload a beatmap</a>
 <a class="btn ghost" href="{{ url_for('profile', username=current_user.username) }}">View public profile</a></p>
 {% if maps %}<table class="diffs"><tr><th>Title</th><th>Category</th><th>Downloads</th><th>Status</th><th></th><th></th></tr>

@@ -15,7 +15,7 @@ import time
 import urllib.request
 import zipfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import wraps
 
 from flask import (Flask, Response, abort, flash, g, jsonify, redirect,
@@ -714,9 +714,22 @@ def create_app(config=None):
         stats = db.query_one(
             "SELECT COUNT(*) AS maps, COALESCE(SUM(downloads),0) AS downloads"
             " FROM beatmaps WHERE hidden = 0")
+        # Daily Spotlight: deterministic per calendar day (same pick the
+        # game makes), blob-free columns only like every listing query.
+        spotlight = None
+        if stats["maps"] and not (q or mode or category or difficulty) and page == 1:
+            offset = date.today().toordinal() % stats["maps"]
+            spotlight = db.query_one(
+                f"SELECT {beatmap_columns()},"
+                " (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
+                " AS fav_count FROM beatmaps b WHERE b.hidden = 0"
+                " ORDER BY b.id ASC LIMIT 1 OFFSET ?", (offset,))
+            if spotlight:
+                attach_difficulties([spotlight])
         return render_template("index.html", beatmaps=rows, q=q, mode=mode,
                                category=category, difficulty=difficulty, sort=sort,
                                page=page, pages=pages, total=total, stats=stats,
+                               spotlight=spotlight,
                                difficulty_filters=DIFFICULTY_FILTERS)
 
     @app.route("/beatmaps/<int:bid>")
