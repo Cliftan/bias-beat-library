@@ -52,17 +52,6 @@ h2{font-size:1.65rem;margin:1.4em 0 .5em}
 .linkbtn.danger{color:var(--danger)}
 form.inline{display:inline}
 
-/* Fanchant ticker */
-.fanchant{position:relative;z-index:1;display:flex;align-items:center;gap:1rem;
-  max-width:1240px;margin:.9rem auto 0;padding:.55rem 1.1rem;overflow:hidden;
-  border:1px solid var(--border);border-radius:999px;background:rgba(10,4,20,.55)}
-.fanchant-label{font-family:var(--display);text-transform:uppercase;letter-spacing:.12em;
-  font-size:.72rem;font-weight:800;color:#ff9ec7;flex:none}
-.fanchant-viewport{overflow:hidden;flex:1;min-width:0}
-.fanchant-track{display:flex;width:max-content;white-space:nowrap;font-family:var(--display);
-  font-weight:800;letter-spacing:.06em;animation:chant 28s linear infinite}
-@keyframes chant{from{transform:translateX(0)}to{transform:translateX(-50%)}}
-
 .flash{position:relative;z-index:1;max-width:1240px;margin:.8rem auto 0;
   padding:.7rem 1rem;border-radius:1rem}
 .flash.ok{background:#123d2a;border:1px solid #1f7a4d}
@@ -229,14 +218,7 @@ table.diffs td:last-child{border-radius:0 .8rem .8rem 0}
 .profile-head{background:var(--panel);border:1px solid var(--border);
   border-radius:1.4rem;padding:1.4rem 1.7rem;margin-top:1.4rem;backdrop-filter:blur(10px)}
 .profile-head h1{margin:.05em 0}
-footer{position:relative;z-index:1;padding:0 1.5rem 2rem;text-align:center;color:var(--muted)}
-.ocean{height:44px;margin:1.2rem auto 1rem;max-width:1240px;opacity:.85;
-  background:
-    radial-gradient(circle 4px at 10px 10px,#ff8fc0 98%,transparent),
-    radial-gradient(circle 4px at 34px 24px,#c4a6ff 98%,transparent),
-    radial-gradient(circle 4px at 58px 8px,#ffd166 98%,transparent),
-    radial-gradient(circle 4px at 82px 26px,#7fd8ff 98%,transparent);
-  background-size:96px 36px;background-repeat:repeat-x}
+footer{position:relative;z-index:1;padding:1.2rem 1.5rem 2rem;text-align:center;color:var(--muted)}
 
 /* Preview button */
 .preview-btn{position:relative;display:inline-flex;align-items:center;gap:.45rem;overflow:hidden;
@@ -280,9 +262,7 @@ footer{position:relative;z-index:1;padding:0 1.5rem 2rem;text-align:center;color
   .detail-stage{grid-template-columns:1fr}
   .detail-card{max-width:340px;margin:0 auto;width:100%}
   .nav{justify-content:center}
-  .fanchant{margin-inline:.8rem}
 }
 @media(prefers-reduced-motion:reduce){
-  .fanchant-track{animation:none}
   *{transition:none!important;scroll-behavior:auto!important}
 }

@@ -1726,7 +1726,9 @@ def test_photocard_stage_home_and_detail(client):
     html = client.get("/").data.decode()
     assert "Daily Spotlight" in html
     assert "Photocard binder" in html
-    assert "fanchant" in html
+    # Fanchant ticker and lightstick-ocean footer removed (matching game).
+    assert "fanchant" not in html
+    assert 'class="ocean"' not in html
     assert "Bias Pick" in html
     # Spotlight hero hides while searching so results stay clean.
     html = client.get("/?q=dynamite").data.decode()

@@ -42,14 +42,6 @@
   </nav>
 </header>
 
-<div class="fanchant" aria-hidden="true">
-  <span class="fanchant-label">Fanchant</span>
-  <div class="fanchant-viewport"><div class="fanchant-track">
-    <span>BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! · BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! ·&nbsp;</span>
-    <span>BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! · BIAS BEAT! · 사랑해! · ENCORE! · DEBUT! · SPOTLIGHT! · COMEBACK! ·&nbsp;</span>
-  </div></div>
-</div>
-
 {% with messages = get_flashed_messages(with_categories=true) %}
   {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
 {% endwith %}
@@ -57,7 +49,6 @@
 <main>{% block content %}{% endblock %}</main>
 
 <footer>
-  <div class="ocean" aria-hidden="true"></div>
   <p>Bias Beat Beatmap Library · <a href="{{ url_for('terms') }}">Upload rules &amp; copyright</a> ·
      <a href="https://github.com/Cliftan/bias-beat-library" rel="noopener">Source</a> ·
      <a href="{{ release_url }}" rel="noopener">Get the game</a></p>

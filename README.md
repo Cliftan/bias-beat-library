@@ -1,6 +1,6 @@
 # Bias Beat Beatmap Library 💜
 
-The Photocard Stage beatmap library website (matching the game's v1.7 design: photocard binder cards, Daily Spotlight hero, fanchant ticker, lightstick-ocean footer) for [Bias Beat](https://github.com/Cliftan/bias-beat),
+The Photocard Stage beatmap library website (matching the game's v1.7 design: photocard binder cards, Daily Spotlight hero) for [Bias Beat](https://github.com/Cliftan/bias-beat),
 Clifton's K-pop rhythm game. Browse and search beatmaps, download them straight into the
 game, create an account, and upload your own charts.
 
