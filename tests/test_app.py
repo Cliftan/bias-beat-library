@@ -1734,3 +1734,405 @@ def test_photocard_stage_home_and_detail(client):
     html = client.get("/?q=dynamite").data.decode()
     assert "Daily Spotlight" not in html
     assert "Dynamite" in html
+
+
+# ---------- leaderboards / game API ----------
+
+def api_token(client, username="mapper1", password="password123"):
+    resp = client.post("/api/auth/login",
+                       json={"username": username, "password": password})
+    assert resp.status_code == 200, resp.data[:300]
+    return resp.get_json()["token"]
+
+
+def bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def score_payload(**overrides):
+    """Valid submission for the default make_biasbeatset Debut chart
+    (40 tap notes, no holds; theoretical max score 41,640)."""
+    payload = {
+        "title": "Test Song", "artist": "Test Artist", "mapper": "mapper1",
+        "difficulty": "Debut", "keys": 4, "note_count": 40,
+        "score": 40000, "accuracy": 100.0, "max_combo": 40, "grade": "SS",
+        "counts": {"Marvelous": 40, "Perfect": 0, "Great": 0, "Good": 0,
+                   "Bad": 0, "Miss": 0},
+        "rate": 1.0, "mods": [],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def leaderboard_params(**overrides):
+    params = {"title": "Test Song", "artist": "Test Artist",
+              "mapper": "mapper1", "difficulty": "Debut",
+              "keys": 4, "note_count": 40}
+    params.update(overrides)
+    return params
+
+
+def publish_test_map(client):
+    register(client)  # mapper1
+    return upload_and_publish(client, make_biasbeatset(), "test.biasbeatset")
+
+
+def test_api_login_me_logout(client, app):
+    register(client)
+    resp = client.post("/api/auth/login",
+                       json={"username": "mapper1", "password": "wrong-pass"})
+    assert resp.status_code == 401
+    resp = client.post("/api/auth/login",
+                       json={"username": "mapper1", "password": "password123"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["username"] == "mapper1" and body["is_admin"] is False
+    token = body["token"]
+    assert token
+    # Only the SHA-256 hash is stored, never the token itself.
+    db = app.extensions["db"]
+    row = db.query_one("SELECT token_hash FROM api_tokens")
+    assert row["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
+    assert row["token_hash"] != token
+
+    assert client.get("/api/me").status_code == 401
+    assert client.get("/api/me", headers=bearer("bogus")).status_code == 401
+    resp = client.get("/api/me", headers=bearer(token))
+    assert resp.status_code == 200
+    assert resp.get_json() == {"username": "mapper1", "is_admin": False}
+
+    resp = client.post("/api/auth/logout", headers=bearer(token))
+    assert resp.status_code == 200 and resp.get_json() == {"ok": True}
+    assert client.get("/api/me", headers=bearer(token)).status_code == 401
+    assert client.post("/api/auth/logout",
+                       headers=bearer(token)).status_code == 401
+    assert db.query_one("SELECT COUNT(*) AS n FROM api_tokens")["n"] == 0
+    # Game client is cross-origin: API responses carry CORS headers.
+    resp = client.options("/api/scores")
+    assert resp.headers["Access-Control-Allow-Origin"] == "*"
+    assert "Authorization" in resp.headers["Access-Control-Allow-Headers"]
+
+
+def test_leaderboard_guest_and_unmatched(client, app):
+    bid = publish_test_map(client)
+    guest = app.test_client()
+    resp = guest.get("/api/leaderboard", query_string=leaderboard_params())
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["matched"] is True
+    assert body["beatmap"] == {"id": bid, "title": "Test Song",
+                               "artist": "Test Artist", "mapper": "mapper1"}
+    assert body["difficulty"]["name"] == "Debut"
+    assert body["difficulty"]["keys"] == 4
+    assert body["difficulty"]["note_count"] == 40
+    assert body["entries"] == [] and body["total"] == 0 and body["me"] is None
+    # Normalized identity: case/whitespace variants still match.
+    resp = guest.get("/api/leaderboard", query_string=leaderboard_params(
+        title="  test   SONG ", difficulty="debut"))
+    assert resp.get_json()["matched"] is True
+    # No match / ambiguous shape -> matched false, still 200.
+    for params in (leaderboard_params(title="Nope"),
+                   leaderboard_params(note_count=41),
+                   leaderboard_params(keys=7),
+                   {"title": "Test Song"}):
+        body = guest.get("/api/leaderboard", query_string=params).get_json()
+        assert body == {"matched": False, "entries": [], "total": 0,
+                        "me": None}
+
+
+def test_submit_best_only_rank_total_me(client, app):
+    publish_test_map(client)
+    token = api_token(client)
+    # Unauthenticated submission is refused.
+    assert client.post("/api/scores", json=score_payload()).status_code == 401
+    # Well-formed but unmatched chart -> 404 matched false.
+    resp = client.post("/api/scores", json=score_payload(title="Nope"),
+                       headers=bearer(token))
+    assert resp.status_code == 404 and resp.get_json()["matched"] is False
+
+    resp = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token))
+    assert resp.status_code == 200, resp.data[:300]
+    body = resp.get_json()
+    assert body["matched"] is True and body["accepted"] is True
+    assert body["improved"] is True
+    assert body["best"]["score"] == 40000 and body["best"]["username"] == "mapper1"
+    assert body["rank"] == 1 and body["total"] == 1
+    assert [e["username"] for e in body["entries"]] == ["mapper1"]
+
+    # Lower score: accepted but does not replace the best.
+    lower = score_payload(
+        score=30000, accuracy=98.75,
+        counts={"Marvelous": 30, "Perfect": 10, "Great": 0, "Good": 0,
+                "Bad": 0, "Miss": 0})
+    body = client.post("/api/scores", json=lower,
+                       headers=bearer(token)).get_json()
+    assert body["accepted"] is True and body["improved"] is False
+    assert body["best"]["score"] == 40000 and body["total"] == 1
+
+    # Higher score replaces it.
+    body = client.post("/api/scores", json=score_payload(score=41000),
+                       headers=bearer(token)).get_json()
+    assert body["improved"] is True and body["best"]["score"] == 41000
+    assert body["total"] == 1
+
+    # A second player ranks below; rank/total/me reflect both.
+    register(client, username="player2")
+    token2 = api_token(client, username="player2")
+    body = client.post("/api/scores", json=score_payload(score=39000),
+                       headers=bearer(token2)).get_json()
+    assert body["rank"] == 2 and body["total"] == 2
+    assert [(e["rank"], e["username"], e["score"]) for e in body["entries"]] == [
+        (1, "mapper1", 41000), (2, "player2", 39000)]
+
+    guest = app.test_client()
+    body = guest.get("/api/leaderboard",
+                     query_string=leaderboard_params()).get_json()
+    assert body["total"] == 2 and body["me"] is None
+    assert body["entries"][0]["grade"] == "SS"
+    assert body["entries"][0]["accuracy"] == 100.0
+    assert body["entries"][0]["max_combo"] == 40
+    assert body["entries"][0]["created_at"] and body["entries"][0]["updated_at"]
+    body = guest.get("/api/leaderboard", query_string=leaderboard_params(),
+                     headers=bearer(token2)).get_json()
+    assert body["me"]["rank"] == 2 and body["me"]["score"] == 39000
+
+
+def test_score_anti_cheat_rejects(client, app):
+    publish_test_map(client)
+    token = api_token(client)
+    cases = [
+        score_payload(score=41641),  # above theoretical max 41,640
+        score_payload(counts={"Marvelous": 39, "Perfect": 0, "Great": 0,
+                              "Good": 0, "Bad": 0, "Miss": 0}),  # sum != 40
+        score_payload(accuracy=99.0),  # counts say 100.0
+        score_payload(grade="S"),  # counts/accuracy say SS
+        score_payload(max_combo=41),  # 40 notes, no holds
+        score_payload(score=40000.5),  # score must be an integer
+        score_payload(grade="F"),  # the game never grades F
+    ]
+    for payload in cases:
+        resp = client.post("/api/scores", json=payload, headers=bearer(token))
+        assert resp.status_code == 422, payload
+        assert resp.get_json()["accepted"] is False
+    db = app.extensions["db"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+    # The exact theoretical max is allowed.
+    resp = client.post("/api/scores", json=score_payload(score=41640),
+                       headers=bearer(token))
+    assert resp.status_code == 200 and resp.get_json()["improved"] is True
+
+
+def test_admin_delete_score_api_and_web(client, app):
+    bid = publish_test_map(client)
+    token = api_token(client)
+    body = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token)).get_json()
+    score_id = body["best"]["id"]
+
+    # Non-admin Bearer -> 403; no auth at all -> 401.
+    assert client.delete(f"/api/admin/scores/{score_id}",
+                         headers=bearer(token)).status_code == 403
+    guest = app.test_client()
+    assert guest.delete(f"/api/admin/scores/{score_id}").status_code == 401
+
+    # Web-session admin may delete through the API.
+    register(client, username="Cliftan")  # ADMIN_USERNAME in fixture
+    resp = client.delete(f"/api/admin/scores/{score_id}")
+    assert resp.status_code == 200 and resp.get_json() == {"ok": True}
+    body = guest.get("/api/leaderboard",
+                     query_string=leaderboard_params()).get_json()
+    assert body["total"] == 0
+    # Deleting again -> 404.
+    assert client.delete(f"/api/admin/scores/{score_id}").status_code == 404
+
+    # Admin Bearer token works too.
+    body = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token)).get_json()
+    admin_token = api_token(client, username="Cliftan")
+    resp = guest.delete(f"/api/admin/scores/{body['best']['id']}",
+                        headers=bearer(admin_token))
+    assert resp.status_code == 200 and resp.get_json() == {"ok": True}
+
+    # Web form delete (detail/admin pages): admin session + CSRF.
+    body = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token)).get_json()
+    score_id = body["best"]["id"]
+    html = client.get("/admin").data.decode()
+    assert "Recent scores" in html and "mapper1" in html
+    resp = client.post(f"/admin/scores/{score_id}/delete",
+                       data={"csrf_token": csrf(client)})
+    assert resp.status_code == 302
+    db = app.extensions["db"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+    # Non-admin web session is forbidden.
+    body = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token)).get_json()
+    other = app.test_client()
+    register(other, username="player9")
+    resp = other.post(f"/admin/scores/{body['best']['id']}/delete",
+                      data={"csrf_token": csrf(other)})
+    assert resp.status_code == 403
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 1
+    assert bid  # listing itself untouched
+
+
+def test_detail_page_shows_leaderboard(client, app):
+    bid = publish_test_map(client)
+    token = api_token(client)
+    client.post("/api/scores", json=score_payload(score=41000),
+                headers=bearer(token))
+    html = client.get(f"/beatmaps/{bid}").data.decode()
+    assert "Leaderboard" in html and "Top scores" in html
+    assert "mapper1" in html and "41,000" in html
+    assert "100.00%" in html and "40×" in html
+    assert 'grade grade-ss' in html
+    assert "lb-me" in html and "You" in html  # own row highlighted
+    assert "No scores yet" in html  # Encore board is empty
+    assert "/admin/scores/" not in html  # no admin buttons for mapper1
+
+    guest = app.test_client()
+    html = guest.get(f"/beatmaps/{bid}").data.decode()
+    assert "41,000" in html and "lb-me" not in html
+
+    register(client, username="Cliftan")
+    html = client.get(f"/beatmaps/{bid}").data.decode()
+    assert "/admin/scores/" in html and "Delete" in html
+
+
+def test_max_score_parsing_all_formats():
+    from parsing import fallback_max_score
+    # .biasbeat with a hold: judgement 1004+1006+1008, +500 complete,
+    # +30 * floor(240/120) ticks = 3578.
+    chart = {"map": {"title": "Hold Song", "artist": "A", "creator": "m",
+                     "difficultyName": "Debut", "keys": 4, "bpm": 120,
+                     "durationMs": 10000,
+                     "notes": [{"time": 1000, "endTime": 1240, "lane": 0},
+                               {"time": 2000, "lane": 1},
+                               {"time": 3000, "lane": 2}]}}
+    diff = parse_upload("hold.biasbeat",
+                        json.dumps(chart).encode())["difficulties"][0]
+    assert diff["note_count"] == 3 and diff["hold_count"] == 1
+    assert diff["max_score"] == 3578
+    # .osz: 30 taps, no holds -> 30000 + 2 * (1+...+30) = 30930.
+    diff = parse_upload("osu.osz", make_osz())["difficulties"][0]
+    assert diff["hold_count"] == 0 and diff["max_score"] == 30930
+    # .qua with a 360 ms hold: judgement 1004+1006, +500, +90 ticks.
+    qua = ("Title: Qua Song\nArtist: Qua Artist\nCreator: qmapper\n"
+           "DifficultyName: Hard\nMode: Keys4\nHitObjects:\n"
+           "- StartTime: 1000\n  Lane: 1\n  EndTime: 1360\n"
+           "- StartTime: 2000\n  Lane: 2\n")
+    diff = parse_upload("qua.qua", qua.encode())["difficulties"][0]
+    assert diff["note_count"] == 2 and diff["hold_count"] == 1
+    assert diff["max_score"] == 2600
+    # Fallback bound is generous relative to a tap-only chart.
+    assert fallback_max_score(40) > 41640
+
+
+def test_legacy_max_score_backfilled_on_submit(client, app):
+    bid = publish_test_map(client)
+    token = api_token(client)
+    db = app.extensions["db"]
+    # Simulate a listing stored before max_score existed.
+    db.execute("UPDATE difficulties SET max_score = 0, hold_count = -1"
+               " WHERE beatmap_id = ?", (bid,))
+    # Over-max is still rejected: the package is parsed to backfill.
+    resp = client.post("/api/scores", json=score_payload(score=41641),
+                       headers=bearer(token))
+    assert resp.status_code == 422
+    row = db.query_one("SELECT max_score, hold_count FROM difficulties"
+                       " WHERE beatmap_id = ? AND name = 'Debut'", (bid,))
+    assert row == {"max_score": 41640, "hold_count": 0}
+    resp = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token))
+    assert resp.status_code == 200
+
+    # Unparseable stored package -> generous fallback, stored once.
+    db.execute("UPDATE beatmaps SET file_blob = ? WHERE id = ?",
+               (db.blob(b"not a package"), bid))
+    db.execute("UPDATE difficulties SET max_score = 0, hold_count = -1"
+               " WHERE beatmap_id = ?", (bid,))
+    from parsing import fallback_max_score
+    resp = client.post("/api/scores", json=score_payload(score=100000),
+                       headers=bearer(token))
+    assert resp.status_code == 200 and resp.get_json()["improved"] is True
+    row = db.query_one("SELECT max_score FROM difficulties"
+                       " WHERE beatmap_id = ? AND name = 'Debut'", (bid,))
+    assert row["max_score"] == fallback_max_score(40)
+
+
+def test_replace_prunes_scores_for_changed_difficulty(client, app):
+    bid = publish_test_map(client)
+    token = api_token(client)
+    client.post("/api/scores", json=score_payload(), headers=bearer(token))
+    db = app.extensions["db"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 1
+
+    # Replace with a package whose Debut/Encore difficulties vanished.
+    replacement = make_biasbeatset(
+        diffs=(("comeback.biasbeat", "Comeback", 4),))
+    resp = client.post(f"/beatmaps/{bid}/replace", data={
+        "csrf_token": csrf(client), "rights": "on",
+        "file": (io.BytesIO(replacement), "v2.biasbeatset")},
+        content_type="multipart/form-data")
+    assert resp.status_code == 302
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+    guest = app.test_client()
+    body = guest.get("/api/leaderboard",
+                     query_string=leaderboard_params()).get_json()
+    assert body["matched"] is False
+
+    # A score on the surviving difficulty survives an identical replace.
+    body = client.post("/api/scores",
+                       json=score_payload(difficulty="Comeback"),
+                       headers=bearer(token)).get_json()
+    assert body["matched"] is True and body["total"] == 1
+    resp = client.post(f"/beatmaps/{bid}/replace", data={
+        "csrf_token": csrf(client), "rights": "on",
+        "file": (io.BytesIO(replacement), "v2.biasbeatset")},
+        content_type="multipart/form-data")
+    assert resp.status_code == 302
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 1
+
+
+def test_bulk_update_in_place_prunes_scores(client, app):
+    register(client)  # mapper1, also the chart creator
+    resp = bulk_upload(client, [(make_biasbeatset(), "test.biasbeatset")],
+                       json_response=True)
+    assert resp.json["summary"]["published"] == 1
+    token = api_token(client)
+    client.post("/api/scores", json=score_payload(), headers=bearer(token))
+    db = app.extensions["db"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 1
+    # Changed package, same identity, Debut difficulty gone.
+    v2 = make_biasbeatset(diffs=(("comeback.biasbeat", "Comeback", 4),))
+    resp = bulk_upload(client, [(v2, "test-v2.biasbeatset")],
+                       json_response=True)
+    assert resp.json["summary"]["updated"] == 1
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+
+
+def test_leaderboard_ambiguous_and_mapper_tiebreak(client, app):
+    first = publish_test_map(client)  # mapper_name mapper1
+    register(client, username="mapper2")
+    second = upload_and_publish(client, make_biasbeatset(),
+                                "test2.biasbeatset")
+    assert second != first
+    guest = app.test_client()
+    # Two listings share title+artist+difficulty+keys+note_count:
+    # without a mapper (or with an unknown one) it is ambiguous.
+    for mapper in ("", "nobody"):
+        body = guest.get("/api/leaderboard", query_string=leaderboard_params(
+            mapper=mapper)).get_json()
+        assert body["matched"] is False and body["total"] == 0
+    body = guest.get("/api/leaderboard", query_string=leaderboard_params(
+        mapper="mapper2")).get_json()
+    assert body["matched"] is True and body["beatmap"]["id"] == second
+    # Submitting with mapper1 lands on the first listing only.
+    token = api_token(client, username="mapper2")
+    body = client.post("/api/scores", json=score_payload(),
+                       headers=bearer(token)).get_json()
+    assert body["matched"] is True and body["beatmap"]["id"] == first
+    body = guest.get("/api/leaderboard", query_string=leaderboard_params(
+        mapper="mapper2")).get_json()
+    assert body["total"] == 0

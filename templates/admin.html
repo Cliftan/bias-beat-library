@@ -27,4 +27,19 @@
  onsubmit="return confirm('Delete this beatmap permanently?')">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <button class="linkbtn danger" type="submit">Delete</button></form></td></tr>{% endfor %}</table>
+<h2>Recent scores</h2>
+{% if recent_scores %}<table class="diffs"><tr><th>Player</th><th>Beatmap</th><th>Difficulty</th><th>Score</th><th>Accuracy</th><th>Grade</th><th>Updated</th><th></th></tr>
+{% for s in recent_scores %}<tr>
+<td>{{ s.username }}</td>
+<td><a href="{{ url_for('beatmap_detail', bid=s.beatmap_id) }}">{{ s.map_artist }} – {{ s.map_title }}</a></td>
+<td>{{ s.difficulty_name }} {{ s.keys }}K</td>
+<td>{{ '{:,}'.format(s.score) }}</td>
+<td>{{ '%.2f'|format(s.accuracy) }}%</td>
+<td><span class="grade grade-{{ s.grade|lower }}">{{ s.grade }}</span></td>
+<td>{{ s.updated_at[:10] }}</td>
+<td><form method="post" action="{{ url_for('admin_delete_score', sid=s.id) }}" class="inline"
+ onsubmit="return confirm('Delete this score?')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn danger" type="submit">Delete</button></form></td></tr>{% endfor %}</table>
+{% else %}<p class="muted">No scores submitted yet.</p>{% endif %}
 {% endblock %}

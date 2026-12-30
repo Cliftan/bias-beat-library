@@ -85,4 +85,52 @@
     {% endif %}
   </aside>
 </section>
+
+<section class="leaderboard-stage">
+  <p class="eyebrow">Leaderboard</p>
+  <h2>Top scores</h2>
+  <div class="lb-grid">
+    {% for d in bm.difficulties %}
+    <div class="lb-card diff-{{ d.name|lower }}">
+      <div class="lb-head">
+        <span class="diff-note" aria-hidden="true">♪</span>
+        <span class="diff-name">{{ d.name }}</span>
+        <span class="chip">{{ d.key_count }}K</span>
+        <span class="lb-total">{{ d.leaderboard_total }} score{{ '' if d.leaderboard_total == 1 else 's' }}</span>
+      </div>
+      {% if d.leaderboard %}
+      <div class="lb-scroll">
+      <table class="lb-table">
+        <tr><th>#</th><th>Player</th><th>Score</th><th>Accuracy</th>
+            <th>Max combo</th><th>Grade</th><th>Date</th>
+            {% if current_user and current_user.is_admin %}<th></th>{% endif %}</tr>
+        {% for e in d.leaderboard %}
+        <tr class="{{ 'lb-me' if e.is_me }}">
+          <td class="lb-rank lb-rank-{{ e.rank }}">{{ e.rank }}</td>
+          <td class="lb-player">{{ e.username }}{% if e.is_me %} <span class="badge bias-pick">You</span>{% endif %}</td>
+          <td class="lb-score">{{ '{:,}'.format(e.score) }}</td>
+          <td>{{ '%.2f'|format(e.accuracy) }}%</td>
+          <td>{{ e.max_combo }}×</td>
+          <td><span class="grade grade-{{ e.grade|lower }}">{{ e.grade }}</span></td>
+          <td class="lb-date">{{ e.updated_at[:10] }}</td>
+          {% if current_user and current_user.is_admin %}
+          <td><form method="post" action="{{ url_for('admin_delete_score', sid=e.id) }}" class="inline"
+               onsubmit="return confirm('Delete this score?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="linkbtn danger" type="submit">Delete</button></form></td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </table>
+      </div>
+      {% else %}
+      <p class="lb-empty">No scores yet — be the first on stage! ♪</p>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% if not current_user %}
+  <p class="muted small">Play this map in Bias Beat while logged in to put your score on the board.</p>
+  {% endif %}
+</section>
 {% endblock %}

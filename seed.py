@@ -65,7 +65,7 @@ def _delete_ids(db, ids):
     id_marks = ", ".join("?" for _ in ids)
     # Delete children explicitly rather than relying on FK cascade
     # (SQLite only cascades when foreign_keys pragma is on).
-    for table in ("difficulties", "favourites", "reports"):
+    for table in ("difficulties", "favourites", "reports", "scores"):
         db.execute(f"DELETE FROM {table} WHERE beatmap_id IN ({id_marks})", ids)
     db.execute(f"DELETE FROM beatmaps WHERE id IN ({id_marks})", ids)
     return len(ids)
@@ -233,9 +233,11 @@ def _insert(db, **kw):
 
 def _add_difficulties(db, beatmap_id, difficulties):
     for d in difficulties:
-        db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating, note_count)"
-                   " VALUES (?, ?, ?, ?, ?)",
-                   (beatmap_id, d["name"], d["keys"], d["star_rating"], d["note_count"]))
+        db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
+                   " note_count, max_score, hold_count)"
+                   " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (beatmap_id, d["name"], d["keys"], d["star_rating"], d["note_count"],
+                    d.get("max_score", 0), d.get("hold_count", -1)))
 
 
 def seed_catalog(db, include_starters=None):

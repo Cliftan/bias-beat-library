@@ -92,6 +92,9 @@ class DB:
     def init_schema(self):
         pk = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
         blob = "BYTEA" if self.is_postgres else "BLOB"
+        # Postgres REAL is float4 (98.76 -> 98.760002... in JSON);
+        # accuracy/rate need float8 there. SQLite REAL is already 8.
+        float8 = "DOUBLE PRECISION" if self.is_postgres else "REAL"
         statements = [
             f"""CREATE TABLE IF NOT EXISTS users (
                 id {pk},
@@ -144,7 +147,41 @@ class DB:
                 name TEXT NOT NULL,
                 keys INTEGER NOT NULL DEFAULT 4,
                 star_rating REAL NOT NULL DEFAULT 0,
-                note_count INTEGER NOT NULL DEFAULT 0
+                note_count INTEGER NOT NULL DEFAULT 0,
+                -- Theoretical score ceiling (parsing._score_bounds).
+                -- 0 = legacy row, backfilled lazily on first score
+                -- submission for that difficulty.
+                max_score INTEGER NOT NULL DEFAULT 0,
+                -- Hold-note count; -1 = unknown (legacy row).
+                hold_count INTEGER NOT NULL DEFAULT -1
+            )""",
+            # Leaderboard best scores: one row per user per
+            # beatmap+difficulty (name+keys; difficulty rows are
+            # deleted/reinserted on replace, so no FK to them).
+            f"""CREATE TABLE IF NOT EXISTS scores (
+                id {pk},
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                beatmap_id INTEGER NOT NULL REFERENCES beatmaps(id) ON DELETE CASCADE,
+                difficulty_name TEXT NOT NULL,
+                keys INTEGER NOT NULL,
+                note_count INTEGER NOT NULL DEFAULT 0,
+                score INTEGER NOT NULL,
+                accuracy {float8} NOT NULL,
+                max_combo INTEGER NOT NULL DEFAULT 0,
+                grade TEXT NOT NULL DEFAULT '',
+                counts_json TEXT NOT NULL DEFAULT '{{}}',
+                rate {float8} NOT NULL DEFAULT 1,
+                mods_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (user_id, beatmap_id, difficulty_name, keys)
+            )""",
+            # Game-client API tokens: only the SHA-256 hash is stored.
+            f"""CREATE TABLE IF NOT EXISTS api_tokens (
+                id {pk},
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
             )""",
             """CREATE TABLE IF NOT EXISTS favourites (
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -213,6 +250,12 @@ class DB:
             # SHA-256 of the stored package; bulk-upload duplicate
             # detection. NULL on legacy rows until boot backfill.
             "file_hash": "TEXT",
+        },
+        "difficulties": {
+            # 0 = legacy; lazily backfilled from the stored package
+            # on first score submission (see app.ensure_max_score).
+            "max_score": "INTEGER NOT NULL DEFAULT 0",
+            "hold_count": "INTEGER NOT NULL DEFAULT -1",
         },
     }
 

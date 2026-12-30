@@ -58,6 +58,20 @@ manual link updates)
   else's listing is skipped.
 - **Moderation** — report button on every map; admin queue to hide/unhide/delete maps
   and resolve reports. Hidden maps 404 for the public (owner/admin still see them).
+- **Leaderboards** — each beatmap page shows a top-10 board per difficulty (score,
+  accuracy, max combo, grade, date; your own row highlighted). The game submits
+  scores through a small JSON API: `POST /api/auth/login` (`{username, password}` →
+  Bearer token, only its SHA-256 hash is stored), `GET /api/me`,
+  `POST /api/auth/logout`, `GET /api/leaderboard?title=&artist=&mapper=&difficulty=&keys=&note_count=`
+  (guests allowed; optional Bearer adds `me`), and `POST /api/scores` (Bearer,
+  best-only per user+difficulty). Charts match by normalized title+artist+difficulty
+  name+keys+note count (mapper breaks ties between duplicate listings; ambiguous
+  matches nothing). Submissions are validated server-side: judgement counts must sum
+  to the note count, accuracy/grade are recomputed from the counts, and score/max
+  combo are bounded by the chart's theoretical ceiling (`difficulties.max_score`,
+  computed at parse time; legacy listings backfill it from the stored package on
+  first submission). Admins can delete scores from the beatmap page, the admin
+  page's recent-scores list, or `DELETE /api/admin/scores/<id>`.
 - **Upload rules & copyright** — `/terms` page: every upload requires a rights
   attestation (you confirm you have the right to share the file), and the page
   documents the copyright/takedown request process. Beatmaps belong to their

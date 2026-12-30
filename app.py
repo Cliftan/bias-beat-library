@@ -7,6 +7,7 @@ Uploaded packages are stored as DB blobs (Render's disk is ephemeral).
 import gc
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -26,7 +27,8 @@ import io
 from db import DB
 from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
                      build_package_cover, extract_package_audio,
-                     find_package_audio, make_preview_clip, parse_upload)
+                     fallback_max_score, find_package_audio,
+                     make_preview_clip, parse_upload)
 from seed import seed_catalog
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
@@ -42,6 +44,12 @@ MAX_BUNDLE_ENTRIES = 100
 # Uploads allowed per user per hour, counted per file (a 14-map batch
 # plus a duplicate-safe re-run fits comfortably).
 UPLOAD_LIMIT_PER_HOUR = 60
+# Score submissions allowed per user per hour (game client).
+SCORE_LIMIT_PER_HOUR = 120
+# Judgement accuracy weights, identical to the game's logic.js
+# JUDGEMENTS. Grade thresholds likewise (grade() never returns F).
+JUDGEMENT_WEIGHTS = {"Marvelous": 1.0, "Perfect": 0.95, "Great": 0.65,
+                     "Good": 0.35, "Bad": 0.15, "Miss": 0.0}
 
 # Every beatmaps column except file_blob. Listing/detail queries must
 # use this: SELECT b.* dragged each ~7 MB package blob into memory on
@@ -465,6 +473,15 @@ def create_app(config=None):
         resp.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
             "script-src 'self'; base-uri 'self'; form-action 'self'")
+        if request.path.startswith("/api/"):
+            # Game client (Electron renderer) is cross-origin. Bearer
+            # tokens only — no cookies — so a wildcard origin is safe
+            # and preflight (automatic OPTIONS) gets these too.
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            resp.headers["Access-Control-Allow-Headers"] = \
+                "Authorization, Content-Type"
+            resp.headers["Access-Control-Allow-Methods"] = \
+                "GET, POST, DELETE, OPTIONS"
         return resp
 
     def check_csrf():
@@ -528,6 +545,21 @@ def create_app(config=None):
             r["difficulties"] = by_map.get(r["id"], [])
         return rows
 
+    def insert_difficulties(beatmap_id, difficulties):
+        """Store parsed difficulties incl. leaderboard score bounds.
+
+        max_score/hold_count default to the legacy sentinels (0/-1)
+        for pending uploads parsed before they existed; the first
+        score submission backfills them from the stored package.
+        """
+        for d in difficulties:
+            db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
+                       " note_count, max_score, hold_count)"
+                       " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (beatmap_id, d["name"], d["keys"], d["star_rating"],
+                        d["note_count"], d.get("max_score", 0),
+                        d.get("hold_count", -1)))
+
     def publish_beatmap(owner_id, mapper_name, parsed, file_name, data,
                         title, artist, genre, category, tags, description="",
                         digest=None):
@@ -561,15 +593,189 @@ def create_app(config=None):
              len(clip) if clip else 0,
              cover_blob, cover_mime, cover_size, cover_hash,
              now_iso(), now_iso()))
-        for d in parsed["difficulties"]:
-            db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
-                       " note_count) VALUES (?, ?, ?, ?, ?)",
-                       (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
+        insert_difficulties(bid, parsed["difficulties"])
         return bid
 
     def normalize_identity(value):
         """Case/whitespace-insensitive identity for duplicate matching."""
         return " ".join(str(value or "").split()).casefold()
+
+    def prune_scores(beatmap_id, new_difficulties):
+        """Drop leaderboard scores whose difficulty changed or vanished.
+
+        Called when a listing's package is replaced/updated in place:
+        a score only survives if a new difficulty still has the same
+        normalized name + keys + note_count it was set on.
+        """
+        keep = {(normalize_identity(d["name"]), d["keys"], d["note_count"])
+                for d in new_difficulties}
+        rows = db.query(
+            "SELECT id, difficulty_name, keys, note_count FROM scores"
+            " WHERE beatmap_id = ?", (beatmap_id,))
+        for row in rows:
+            if (normalize_identity(row["difficulty_name"]), row["keys"],
+                    row["note_count"]) not in keep:
+                db.execute("DELETE FROM scores WHERE id = ?", (row["id"],))
+
+    # ---------- leaderboard / game API helpers ----------
+    def match_difficulty(title, artist, mapper, difficulty, keys, note_count):
+        """Match a played chart to a visible library difficulty.
+
+        Identity is normalized title+artist+difficulty name, plus exact
+        keys+note_count. Mapper is only a tiebreak: a single candidate
+        matches even if its mapper credit differs (single uploads are
+        credited to the uploader, not the chart's creator), while
+        several candidates need exactly one mapper_name match or the
+        play is ambiguous and matches nothing. Returns a candidate
+        dict or None. Identity columns only — never package blobs.
+        """
+        rows = db.query(
+            "SELECT b.id AS beatmap_id, b.title, b.artist, b.mapper_name,"
+            " d.id AS diff_id, d.name AS diff_name, d.keys, d.note_count,"
+            " d.max_score, d.hold_count"
+            " FROM beatmaps b JOIN difficulties d ON d.beatmap_id = b.id"
+            " WHERE b.hidden = 0 AND d.keys = ? AND d.note_count = ?",
+            (keys, note_count))
+        want = (normalize_identity(title), normalize_identity(artist),
+                normalize_identity(difficulty))
+        candidates = [r for r in rows
+                      if (normalize_identity(r["title"]),
+                          normalize_identity(r["artist"]),
+                          normalize_identity(r["diff_name"])) == want]
+        if not candidates:
+            return None
+        # Duplicate difficulty rows on one listing are one match;
+        # keep the most generous score bound among them.
+        by_map = {}
+        for r in candidates:
+            current = by_map.get(r["beatmap_id"])
+            if current is None or (r["max_score"] or 0) > (current["max_score"] or 0):
+                by_map[r["beatmap_id"]] = r
+        candidates = list(by_map.values())
+        if len(candidates) == 1:
+            return candidates[0]
+        mapper_norm = normalize_identity(mapper)
+        if mapper_norm:
+            preferred = [r for r in candidates
+                         if normalize_identity(r["mapper_name"]) == mapper_norm]
+            if len(preferred) == 1:
+                return preferred[0]
+        return None  # ambiguous
+
+    def score_entry(row, rank):
+        try:
+            counts = json.loads(row.get("counts_json") or "{}")
+        except ValueError:
+            counts = {}
+        try:
+            mods = json.loads(row.get("mods_json") or "[]")
+        except ValueError:
+            mods = []
+        return {"id": row["id"], "rank": rank, "username": row["username"],
+                "score": row["score"], "accuracy": row["accuracy"],
+                "max_combo": row["max_combo"], "grade": row["grade"],
+                "counts": counts, "rate": row["rate"], "mods": mods,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"]}
+
+    def leaderboard_rows(beatmap_id, difficulty_name, keys, note_count):
+        return db.query(
+            "SELECT s.*, u.username FROM scores s"
+            " JOIN users u ON u.id = s.user_id"
+            " WHERE s.beatmap_id = ? AND LOWER(s.difficulty_name) = LOWER(?)"
+            " AND s.keys = ? AND s.note_count = ?"
+            " ORDER BY s.score DESC, s.accuracy DESC,"
+            " s.updated_at ASC, s.id ASC",
+            (beatmap_id, difficulty_name, keys, note_count))
+
+    def leaderboard_payload(candidate, user):
+        rows = leaderboard_rows(candidate["beatmap_id"],
+                                candidate["diff_name"], candidate["keys"],
+                                candidate["note_count"])
+        entries = [score_entry(r, i + 1) for i, r in enumerate(rows[:10])]
+        me = None
+        if user:
+            for i, r in enumerate(rows):
+                if r["user_id"] == user["id"]:
+                    me = score_entry(r, i + 1)
+                    break
+        return {
+            "matched": True,
+            "beatmap": {"id": candidate["beatmap_id"],
+                        "title": candidate["title"],
+                        "artist": candidate["artist"],
+                        "mapper": candidate["mapper_name"]},
+            "difficulty": {"name": candidate["diff_name"],
+                           "keys": candidate["keys"],
+                           "note_count": candidate["note_count"],
+                           "max_score": candidate["max_score"]},
+            "entries": entries, "total": len(rows), "me": me,
+        }
+
+    def ensure_max_score(candidate):
+        """Fill a legacy difficulty's max_score (0) before validating.
+
+        Parses the stored package once and backfills every difficulty
+        of the listing that matches by name+keys+note_count. Any
+        failure (no blob, unparseable package, difficulty gone)
+        stores the generous note_count fallback instead, so the blob
+        is never re-loaded on later submissions. Mutates candidate.
+        """
+        if candidate["max_score"]:
+            return candidate["max_score"]
+        parsed = None
+        row = db.query_one(
+            "SELECT file_name, file_blob FROM beatmaps WHERE id = ?",
+            (candidate["beatmap_id"],))
+        if row and row["file_blob"]:
+            try:
+                parsed = parse_upload(row["file_name"] or "map.biasbeatset",
+                                      bytes(row["file_blob"]))
+            except Exception:
+                parsed = None
+        del row
+        matched = None
+        if parsed:
+            for d in parsed.get("difficulties") or []:
+                db.execute(
+                    "UPDATE difficulties SET max_score = ?, hold_count = ?"
+                    " WHERE beatmap_id = ? AND LOWER(name) = LOWER(?)"
+                    " AND keys = ? AND note_count = ? AND max_score = 0",
+                    (d.get("max_score", 0), d.get("hold_count", -1),
+                     candidate["beatmap_id"], d["name"], d["keys"],
+                     d["note_count"]))
+                if (normalize_identity(d["name"])
+                        == normalize_identity(candidate["diff_name"])
+                        and d["keys"] == candidate["keys"]
+                        and d["note_count"] == candidate["note_count"]):
+                    # Most generous bound if the package somehow
+                    # carries duplicate difficulties.
+                    if matched is None or (d.get("max_score", 0)
+                                           > matched.get("max_score", 0)):
+                        matched = d
+        if matched and matched.get("max_score"):
+            candidate["max_score"] = matched["max_score"]
+            candidate["hold_count"] = matched.get("hold_count", -1)
+        else:
+            candidate["max_score"] = fallback_max_score(candidate["note_count"])
+            db.execute(
+                "UPDATE difficulties SET max_score = ? WHERE id = ?"
+                " AND max_score = 0",
+                (candidate["max_score"], candidate["diff_id"]))
+        return candidate["max_score"]
+
+    def bearer_user():
+        """(user, token_hash) from an Authorization: Bearer header."""
+        header = request.headers.get("Authorization") or ""
+        scheme, _, token = header.partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token:
+            return None, None
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        user = db.query_one(
+            "SELECT u.* FROM api_tokens t JOIN users u ON u.id = t.user_id"
+            " WHERE t.token_hash = ?", (token_hash,))
+        return user, token_hash
 
     def find_bulk_match(owner_id, parsed, mapper_name, digest):
         """Classify a bulk-uploaded package against existing listings.
@@ -652,11 +858,8 @@ def create_app(config=None):
              now_iso(), existing["id"], owner_id))
         db.execute("DELETE FROM difficulties WHERE beatmap_id = ?",
                    (existing["id"],))
-        for d in parsed["difficulties"]:
-            db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
-                       " note_count) VALUES (?, ?, ?, ?, ?)",
-                       (existing["id"], d["name"], d["keys"], d["star_rating"],
-                        d["note_count"]))
+        insert_difficulties(existing["id"], parsed["difficulties"])
+        prune_scores(existing["id"], parsed["difficulties"])
         return existing["id"]
 
     # ---------- catalog ----------
@@ -736,6 +939,29 @@ def create_app(config=None):
     def beatmap_detail(bid):
         bm = visible_or_404(beatmap_row(bid))
         attach_difficulties([bm])
+        # Leaderboard per difficulty: one query for the whole listing,
+        # grouped by normalized name+keys+note_count. Top 10, plus the
+        # viewer's own row (highlighted) even when it ranks below 10.
+        score_rows = db.query(
+            "SELECT s.*, u.username FROM scores s"
+            " JOIN users u ON u.id = s.user_id WHERE s.beatmap_id = ?"
+            " ORDER BY s.score DESC, s.accuracy DESC,"
+            " s.updated_at ASC, s.id ASC", (bid,))
+        boards = defaultdict(list)
+        for r in score_rows:
+            boards[(normalize_identity(r["difficulty_name"]), r["keys"],
+                    r["note_count"])].append(r)
+        for d in bm["difficulties"]:
+            rows = boards.get((normalize_identity(d["name"]), d["keys"],
+                               d["note_count"]), [])
+            d["leaderboard_total"] = len(rows)
+            entries = []
+            for i, r in enumerate(rows):
+                entry = score_entry(r, i + 1)
+                entry["is_me"] = bool(g.user and r["user_id"] == g.user["id"])
+                if i < 10 or entry["is_me"]:
+                    entries.append(entry)
+            d["leaderboard"] = entries
         is_fav = False
         if g.user:
             is_fav = bool(db.query_one(
@@ -1232,10 +1458,8 @@ def create_app(config=None):
                  cover_blob, cover_mime, cover_size, cover_hash,
                  now_iso(), bid))
             db.execute("DELETE FROM difficulties WHERE beatmap_id = ?", (bid,))
-            for d in parsed["difficulties"]:
-                db.execute("INSERT INTO difficulties (beatmap_id, name, keys, star_rating,"
-                           " note_count) VALUES (?, ?, ?, ?, ?)",
-                           (bid, d["name"], d["keys"], d["star_rating"], d["note_count"]))
+            insert_difficulties(bid, parsed["difficulties"])
+            prune_scores(bid, parsed["difficulties"])
             flash("Package replaced — downloads now include the new file"
                   + (" with its song preview." if audio else "."), "ok")
             return redirect(url_for("beatmap_detail", bid=bid))
@@ -1331,7 +1555,14 @@ def create_app(config=None):
         maps = db.query(
             f"SELECT {beatmap_columns('')} FROM beatmaps"
             " ORDER BY created_at DESC LIMIT 100")
-        return render_template("admin.html", reports=reports, maps=maps)
+        recent_scores = db.query(
+            "SELECT s.*, u.username, b.title AS map_title,"
+            " b.artist AS map_artist FROM scores s"
+            " JOIN users u ON u.id = s.user_id"
+            " JOIN beatmaps b ON b.id = s.beatmap_id"
+            " ORDER BY s.updated_at DESC, s.id DESC LIMIT 20")
+        return render_template("admin.html", reports=reports, maps=maps,
+                               recent_scores=recent_scores)
 
     @app.route("/admin/beatmaps/<int:bid>/toggle-hidden", methods=["POST"])
     @admin_required
@@ -1352,6 +1583,234 @@ def create_app(config=None):
         db.execute("UPDATE reports SET status = 'resolved' WHERE id = ?", (rid,))
         flash("Report resolved.", "ok")
         return redirect(url_for("admin"))
+
+    @app.route("/admin/scores/<int:sid>/delete", methods=["POST"])
+    @admin_required
+    def admin_delete_score(sid):
+        check_csrf()
+        if not db.query_one("SELECT id FROM scores WHERE id = ?", (sid,)):
+            abort(404)
+        db.execute("DELETE FROM scores WHERE id = ?", (sid,))
+        flash("Score deleted.", "ok")
+        referrer = request.referrer or ""
+        if referrer.startswith(request.host_url):
+            return redirect(referrer)
+        return redirect(url_for("admin"))
+
+    # ---------- game API (Bearer tokens + leaderboards) ----------
+    @app.route("/api/auth/login", methods=["POST"])
+    def api_login():
+        if not limiter.allow(f"auth:{request.remote_addr}", 20, 600):
+            return jsonify({"error": "Too many attempts. Try again in a few minutes."}), 429
+        data = request.get_json(silent=True) or {}
+        username = data.get("username")
+        password = data.get("password")
+        user = None
+        if isinstance(username, str) and isinstance(password, str):
+            user = db.query_one("SELECT * FROM users WHERE username_lower = ?",
+                                (username.strip().lower(),))
+        if not user or not check_password_hash(user["password_hash"], password):
+            return jsonify({"error": "Wrong username or password."}), 401
+        maybe_promote_admin(user)
+        token = secrets.token_urlsafe(32)
+        db.insert("INSERT INTO api_tokens (user_id, token_hash, created_at)"
+                  " VALUES (?, ?, ?)",
+                  (user["id"], hashlib.sha256(token.encode()).hexdigest(),
+                   now_iso()))
+        return jsonify({"token": token, "username": user["username"],
+                        "is_admin": bool(user["is_admin"])})
+
+    @app.route("/api/auth/logout", methods=["POST"])
+    def api_logout():
+        user, token_hash = bearer_user()
+        if not user:
+            return jsonify({"error": "Not logged in."}), 401
+        db.execute("DELETE FROM api_tokens WHERE token_hash = ?", (token_hash,))
+        return jsonify({"ok": True})
+
+    @app.route("/api/me")
+    def api_me():
+        user, _ = bearer_user()
+        if not user:
+            return jsonify({"error": "Not logged in."}), 401
+        return jsonify({"username": user["username"],
+                        "is_admin": bool(user["is_admin"])})
+
+    @app.route("/api/leaderboard")
+    def api_leaderboard():
+        user, _ = bearer_user()  # optional: guests get me = null
+        try:
+            keys = int(request.args.get("keys"))
+            note_count = int(request.args.get("note_count"))
+        except (TypeError, ValueError):
+            keys = note_count = None
+        candidate = None
+        if keys is not None and note_count is not None:
+            candidate = match_difficulty(
+                request.args.get("title") or "",
+                request.args.get("artist") or "",
+                request.args.get("mapper") or "",
+                request.args.get("difficulty") or "",
+                keys, note_count)
+        if not candidate:
+            return jsonify({"matched": False, "entries": [], "total": 0,
+                            "me": None})
+        return jsonify(leaderboard_payload(candidate, user))
+
+    @app.route("/api/scores", methods=["POST"])
+    def api_submit_score():
+        user, _ = bearer_user()
+        if not user:
+            return jsonify({"error": "Not logged in."}), 401
+        if not limiter.allow(f"scores:{user['id']}",
+                             SCORE_LIMIT_PER_HOUR, 3600):
+            return jsonify({"error": "Too many score submissions. "
+                                     "Try again later."}), 429
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"matched": False,
+                            "error": "Expected a JSON score submission."}), 422
+
+        def invalid(message, matched=False):
+            return jsonify({"matched": matched, "accepted": False,
+                            "improved": False, "error": message}), 422
+
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        title = data.get("title")
+        artist = data.get("artist", "")
+        mapper = data.get("mapper", "")
+        difficulty = data.get("difficulty")
+        if not isinstance(title, str) or not title.strip() \
+                or not isinstance(artist, str) \
+                or not isinstance(mapper, str) \
+                or not isinstance(difficulty, str) or not difficulty.strip():
+            return invalid("Missing chart identity (title/artist/mapper/difficulty).")
+        keys, note_count = data.get("keys"), data.get("note_count")
+        score, max_combo = data.get("score"), data.get("max_combo")
+        accuracy, grade = data.get("accuracy"), data.get("grade")
+        counts = data.get("counts")
+        rate = data.get("rate", 1)
+        mods = data.get("mods", [])
+        if not is_int(keys) or not is_int(note_count) or note_count <= 0 \
+                or not is_int(score) or score < 0 \
+                or not is_int(max_combo) or max_combo < 0:
+            return invalid("keys/note_count/score/max_combo must be integers.")
+        if isinstance(accuracy, bool) \
+                or not isinstance(accuracy, (int, float)) \
+                or not math.isfinite(accuracy) \
+                or not 0 <= accuracy <= 100:
+            return invalid("accuracy must be a number between 0 and 100.")
+        if not isinstance(grade, str) or grade not in ("SS", "S", "A", "B", "C", "D"):
+            return invalid("grade must be one of SS/S/A/B/C/D.")
+        if not isinstance(counts, dict) or any(
+                not is_int(counts.get(name, 0)) or counts.get(name, 0) < 0
+                for name in JUDGEMENT_WEIGHTS):
+            return invalid("counts must map each judgement to a count.")
+        counts = {name: counts.get(name, 0) for name in JUDGEMENT_WEIGHTS}
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) \
+                or not math.isfinite(rate) or not 0 < rate <= 10:
+            return invalid("rate must be a positive number.")
+        if not isinstance(mods, (list, dict)) \
+                or len(json.dumps(mods)) > 2000:
+            return invalid("mods must be a list or object.")
+
+        candidate = match_difficulty(title, artist, mapper, difficulty,
+                                     keys, note_count)
+        if not candidate:
+            return jsonify({"matched": False, "accepted": False,
+                            "improved": False, "best": None, "rank": None,
+                            "total": 0, "entries": []}), 404
+
+        # Anti-cheat: recompute everything derivable from counts and
+        # bound the rest by the chart's theoretical ceiling.
+        if sum(counts.values()) != candidate["note_count"]:
+            return invalid("Judgement counts do not add up to the "
+                           "chart's note count.", matched=True)
+        recomputed_accuracy = 100.0 * sum(
+            counts[name] * weight
+            for name, weight in JUDGEMENT_WEIGHTS.items()) \
+            / candidate["note_count"]
+        if abs(accuracy - recomputed_accuracy) > 0.02:
+            return invalid("accuracy does not match the judgement counts.",
+                           matched=True)
+        if recomputed_accuracy >= 98.5 and counts["Miss"] == 0:
+            expected_grade = "SS"
+        elif recomputed_accuracy >= 95:
+            expected_grade = "S"
+        elif recomputed_accuracy >= 90:
+            expected_grade = "A"
+        elif recomputed_accuracy >= 80:
+            expected_grade = "B"
+        elif recomputed_accuracy >= 70:
+            expected_grade = "C"
+        else:
+            expected_grade = "D"
+        if grade != expected_grade:
+            return invalid("grade does not match the accuracy/counts.",
+                           matched=True)
+        hold_count = candidate["hold_count"]
+        combo_bound = candidate["note_count"] + (
+            hold_count if hold_count is not None and hold_count >= 0
+            else candidate["note_count"])
+        if max_combo > combo_bound:
+            return invalid("max_combo is higher than this chart allows.",
+                           matched=True)
+        if score > ensure_max_score(candidate):
+            return invalid("score is higher than this chart allows.",
+                           matched=True)
+
+        # Best-only upsert per user+beatmap+difficulty+keys.
+        existing = db.query_one(
+            "SELECT * FROM scores WHERE user_id = ? AND beatmap_id = ?"
+            " AND LOWER(difficulty_name) = LOWER(?) AND keys = ?",
+            (user["id"], candidate["beatmap_id"],
+             candidate["diff_name"], keys))
+        improved = False
+        if existing is None:
+            db.insert(
+                "INSERT INTO scores (user_id, beatmap_id, difficulty_name,"
+                " keys, note_count, score, accuracy, max_combo, grade,"
+                " counts_json, rate, mods_json, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (user["id"], candidate["beatmap_id"],
+                 candidate["diff_name"], keys, note_count, score,
+                 float(accuracy), max_combo, grade, json.dumps(counts),
+                 float(rate), json.dumps(mods), now_iso(), now_iso()))
+            improved = True
+        elif score > existing["score"]:
+            db.execute(
+                "UPDATE scores SET difficulty_name = ?, note_count = ?,"
+                " score = ?, accuracy = ?, max_combo = ?, grade = ?,"
+                " counts_json = ?, rate = ?, mods_json = ?,"
+                " updated_at = ? WHERE id = ?",
+                (candidate["diff_name"], note_count, score,
+                 float(accuracy), max_combo, grade, json.dumps(counts),
+                 float(rate), json.dumps(mods), now_iso(), existing["id"]))
+            improved = True
+        payload = leaderboard_payload(candidate, user)
+        return jsonify({"matched": True, "accepted": True,
+                        "improved": improved, "best": payload["me"],
+                        "rank": payload["me"]["rank"] if payload["me"] else None,
+                        "total": payload["total"],
+                        "entries": payload["entries"],
+                        "beatmap": payload["beatmap"],
+                        "difficulty": payload["difficulty"]})
+
+    @app.route("/api/admin/scores/<int:sid>", methods=["DELETE"])
+    def api_admin_delete_score(sid):
+        user, _ = bearer_user()
+        if user is None:
+            user = g.user  # web session admin also allowed
+        if not user:
+            return jsonify({"error": "Not logged in."}), 401
+        if not user["is_admin"]:
+            return jsonify({"error": "Admins only."}), 403
+        if not db.query_one("SELECT id FROM scores WHERE id = ?", (sid,)):
+            return jsonify({"ok": False, "error": "No such score."}), 404
+        db.execute("DELETE FROM scores WHERE id = ?", (sid,))
+        return jsonify({"ok": True})
 
     # ---------- misc ----------
     @app.route("/terms")

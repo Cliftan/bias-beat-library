@@ -101,6 +101,47 @@ def _clean(text, limit=200):
     return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
 
 
+def _score_bounds(notes):
+    """(max_score, hold_count) theoretical score ceiling for a chart.
+
+    Mirrors the game's scoring (renderer/game.js): a non-Bad/Miss
+    judgement scores round(weight * 1000 * (1 + min(combo, 500)/500))
+    with combo incremented first; a completed hold adds +500 and
+    combo+1; holding adds +30 per 120 ms tick. The all-Marvelous
+    ceiling therefore bounds the combo at the i-th judgement by
+    i + hold_count (every hold already completed — generous, never
+    reachable in a real play, so a legit score can never exceed it):
+        sum_i round(1000 * (1 + min(i + hold_count, 500) / 500))
+        + 500 * hold_count
+        + 30 * sum(floor((end - start) / 120) for each hold)
+    notes: list of (time_ms, end_ms_or_None, lane_or_None). A note is
+    a hold only when end > start (a .osu tap's extras parse to end 0).
+    """
+    holds = [(t, e) for t, e, *_ in notes
+             if isinstance(t, (int, float)) and isinstance(e, (int, float))
+             and e > t]
+    hold_count = len(holds)
+    judgement = sum(
+        round(1000 * (1 + min(i + hold_count, 500) / 500))
+        for i in range(1, len(notes) + 1))
+    ticks = sum(int((e - t) // 120) for t, e in holds)
+    return judgement + 500 * hold_count + 30 * ticks, hold_count
+
+
+def fallback_max_score(note_count):
+    """Generous score ceiling from note_count alone.
+
+    Used only when a legacy listing's stored package cannot be parsed
+    to backfill its real max_score: assumes every note is a hold of up
+    to ~10 s (83 ticks), so the bound stays a sanity cap rather than
+    rejecting legit scores on a chart we could not inspect.
+    """
+    n = max(0, int(note_count or 0))
+    judgement = sum(
+        round(1000 * (1 + min(i + n, 500) / 500)) for i in range(1, n + 1))
+    return judgement + 500 * n + 30 * 83 * n
+
+
 # ---------- single-chart parsers (return difficulty dict + meta) ----------
 
 def parse_biasbeat(text):
@@ -119,6 +160,7 @@ def parse_biasbeat(text):
             notes.append((n["time"], n.get("endTime"), n.get("lane")))
     keys = chart.get("keys") if chart.get("keys") in (4, 7) else 4
     length = int((chart.get("durationMs") or (notes[-1][0] if notes else 0)) / 1000)
+    max_score, hold_count = _score_bounds(notes)
     return {
         "title": _clean(chart.get("title")), "artist": _clean(chart.get("artist")),
         "mapper": _clean(chart.get("creator")), "genre": _clean(chart.get("genre"), 60),
@@ -126,7 +168,8 @@ def parse_biasbeat(text):
         "bpm": float(chart.get("bpm") or 0), "length_sec": length,
         "difficulty": {"name": _clean(chart.get("difficultyName"), 60) or "Normal",
                        "keys": keys, "star_rating": _rating(notes),
-                       "note_count": len(notes)},
+                       "note_count": len(notes), "max_score": max_score,
+                       "hold_count": hold_count},
     }
 
 
@@ -177,13 +220,15 @@ def parse_osu(text):
     notes = [(t, e, min(keys - 1, max(0, int(x * keys / 512))))
              for t, e, x in notes]
     length = int((notes[-1][0] if notes else 0) / 1000)
+    max_score, hold_count = _score_bounds(notes)
     return {
         "title": _clean(meta.get("Title")), "artist": _clean(meta.get("Artist")),
         "mapper": _clean(meta.get("Creator")), "genre": "", "tags": _clean(meta.get("Tags"), 200),
         "bpm": bpm, "length_sec": length,
         "difficulty": {"name": _clean(meta.get("Version"), 60) or "Normal",
                        "keys": keys, "star_rating": _rating(notes),
-                       "note_count": len(notes)},
+                       "note_count": len(notes), "max_score": max_score,
+                       "hold_count": hold_count},
     }
 
 
@@ -226,13 +271,15 @@ def parse_qua(text):
     keys = 7 if "7" in mode else 4
     note_tuples = [(t, e, lane) for t, e, lane in notes]
     length = int((note_tuples[-1][0] if note_tuples else 0) / 1000)
+    max_score, hold_count = _score_bounds(note_tuples)
     return {
         "title": _clean(meta.get("Title")), "artist": _clean(meta.get("Artist")),
         "mapper": _clean(meta.get("Creator")), "genre": "", "tags": _clean(meta.get("Tags"), 200),
         "bpm": bpm, "length_sec": length,
         "difficulty": {"name": _clean(meta.get("DifficultyName"), 60) or "Normal",
                        "keys": keys, "star_rating": _rating(note_tuples),
-                       "note_count": len(note_tuples)},
+                       "note_count": len(note_tuples), "max_score": max_score,
+                       "hold_count": hold_count},
     }
 
 
@@ -599,7 +646,8 @@ def parse_upload(filename, data):
     """Validate an uploaded file and extract catalog metadata.
 
     Returns dict: title, artist, mapper, genre, tags, bpm, length_sec,
-    difficulties [ {name, keys, star_rating, note_count} ], ext, and
+    difficulties [ {name, keys, star_rating, note_count, max_score,
+    hold_count} ], ext, and
     audio ({"name", "mime", "size"} for packages containing a song
     file, else None — single charts never carry audio), and cover
     (same shape, for the package background image).
