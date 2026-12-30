@@ -1923,6 +1923,136 @@ def test_score_anti_cheat_rejects(client, app):
     assert resp.status_code == 200 and resp.get_json()["improved"] is True
 
 
+def test_api_non_object_json_bodies(client, app):
+    register(client)
+    token = api_token(client)
+    # Non-object JSON (list/string/number/bool/null) and malformed
+    # JSON must be a clean 422, never a 500, on both body-reading API
+    # endpoints. (Logout/me/leaderboard/admin-delete read no body.)
+    for body in ('[1, 2]', '"mapper1"', '42', 'true', 'null', '{oops'):
+        resp = client.post("/api/auth/login", data=body,
+                           content_type="application/json")
+        assert resp.status_code == 422, body
+        resp = client.post("/api/scores", data=body,
+                           content_type="application/json",
+                           headers=bearer(token))
+        assert resp.status_code == 422, body
+        assert resp.get_json()["matched"] is False
+    # Non-string credentials for a real user: 401, not a hash crash.
+    for payload in ({"username": "mapper1", "password": [1]},
+                    {"username": ["mapper1"], "password": "password123"},
+                    {"username": "mapper1", "password": 123},
+                    {"username": None, "password": None}, {}):
+        resp = client.post("/api/auth/login", json=payload)
+        assert resp.status_code == 401, payload
+    # A well-formed login still works afterwards.
+    assert api_token(client)
+
+
+def test_score_anti_cheat_counts_consistency(client, app):
+    publish_test_map(client)
+    token = api_token(client)
+    counts = lambda **kw: {name: kw.get(name, 0) for name in (  # noqa: E731
+        "Marvelous", "Perfect", "Great", "Good", "Bad", "Miss")}
+    cases = [
+        # Score far above what the counts can produce (chart ceiling
+        # is 41,640; 20 Marvelous + 20 Miss caps at 20,420).
+        score_payload(score=40000, accuracy=50.0, max_combo=20, grade="D",
+                      counts=counts(Marvelous=20, Miss=20)),
+        # All-Good counts cap at 14,576, not a Marvelous-level score.
+        score_payload(score=40000, accuracy=35.0, grade="D",
+                      counts=counts(Good=40)),
+        # All-Miss scores nothing on a tap-only chart.
+        score_payload(score=1, accuracy=0.0, max_combo=0, grade="D",
+                      counts=counts(Miss=40)),
+        # Absurdly low score for all-Marvelous counts.
+        score_payload(score=1000),
+        # max_combo cannot exceed the non-Bad/Miss notes (no holds):
+        # 31 > 30 scoring hits, and a 40 "full combo" with 10 misses.
+        score_payload(score=30000, accuracy=75.0, max_combo=31, grade="C",
+                      counts=counts(Marvelous=30, Miss=10)),
+        score_payload(score=30000, accuracy=75.0, max_combo=40, grade="C",
+                      counts=counts(Marvelous=30, Miss=10)),
+        # Bad also breaks combo: 39 Marvelous + 1 Bad cannot full-combo.
+        score_payload(score=40000, accuracy=97.88, max_combo=40, grade="S",
+                      counts=counts(Marvelous=39, Bad=1)),
+        # No breaks at all means max_combo is the full 40, not 39/0.
+        score_payload(max_combo=39),
+        score_payload(max_combo=0),
+        # Leaderboards are 1.00x only.
+        score_payload(rate=1.25),
+        score_payload(rate=0.75),
+        score_payload(rate="1.0"),
+        # Mirror/Random change the chart; unknown mods and
+        # non-boolean no-fail are not shapes the game sends.
+        score_payload(mods={"mirror": True, "random": False,
+                            "noFail": False}),
+        score_payload(mods={"mirror": False, "random": True,
+                            "noFail": False}),
+        score_payload(mods={"speed": True}),
+        score_payload(mods={"noFail": "yes"}),
+        score_payload(mods={"no_fail": 1}),
+        score_payload(mods=["mirror"]),
+        score_payload(mods=["unknown"]),
+        score_payload(mods="mirror"),
+        # Unknown judgement names in counts.
+        score_payload(counts={**counts(Marvelous=40), "PerfectPlus": 0}),
+    ]
+    for payload in cases:
+        resp = client.post("/api/scores", json=payload, headers=bearer(token))
+        assert resp.status_code == 422, payload
+        assert resp.get_json()["accepted"] is False
+    db = app.extensions["db"]
+    assert db.query_one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+    # The exact game payload shape (core/leaderboard.js
+    # buildScorePayload) still passes, at the exact legit score for
+    # 40 Marvelous in a row: sum round(1000 * (1 + combo/500)).
+    resp = client.post(
+        "/api/scores",
+        json=score_payload(score=41640, mods={"mirror": False,
+                                              "random": False,
+                                              "noFail": True}),
+        headers=bearer(token))
+    assert resp.status_code == 200 and resp.get_json()["improved"] is True
+    # no_fail spelling and the legacy list form are accepted too.
+    for mods in ({"no_fail": True}, ["noFail"], []):
+        resp = client.post("/api/scores",
+                           json=score_payload(score=41000, mods=mods),
+                           headers=bearer(token))
+        assert resp.status_code == 200, mods
+        assert resp.get_json()["accepted"] is True
+
+
+def test_score_anti_cheat_hold_chart_legit(client, app):
+    # 3 notes, one 240 ms hold: a legit all-Marvelous play scores
+    # 1002 (head, combo 1) + 60 (2 hold ticks) + 500 (hold complete,
+    # combo 2) + 1006 (combo 3) + 1008 (combo 4) = 3576 with
+    # max_combo 4 — above the note count, via the hold completion.
+    register(client)
+    chart = {"map": {"title": "Hold Song", "artist": "A", "creator": "m",
+                     "difficultyName": "Debut", "keys": 4, "bpm": 120,
+                     "durationMs": 10000,
+                     "notes": [{"time": 1000, "endTime": 1240, "lane": 0},
+                               {"time": 2000, "lane": 1},
+                               {"time": 3000, "lane": 2}]}}
+    upload_and_publish(client, json.dumps(chart).encode(), "hold.biasbeat")
+    token = api_token(client)
+    payload = score_payload(
+        title="Hold Song", artist="A", mapper="m", note_count=3,
+        score=3576, max_combo=4,
+        counts={"Marvelous": 3, "Perfect": 0, "Great": 0, "Good": 0,
+                "Bad": 0, "Miss": 0},
+        mods={"mirror": False, "random": False, "noFail": False})
+    resp = client.post("/api/scores", json=payload, headers=bearer(token))
+    assert resp.status_code == 200, resp.data[:300]
+    assert resp.get_json()["improved"] is True
+    # One combo / one point beyond the hold chart's ceiling rejects.
+    for override in ({"max_combo": 5}, {"score": 3579}):
+        resp = client.post("/api/scores", json={**payload, **override},
+                           headers=bearer(token))
+        assert resp.status_code == 422, override
+
+
 def test_admin_delete_score_api_and_web(client, app):
     bid = publish_test_map(client)
     token = api_token(client)

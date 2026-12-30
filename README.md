@@ -67,10 +67,13 @@ manual link updates)
   best-only per user+difficulty). Charts match by normalized title+artist+difficulty
   name+keys+note count (mapper breaks ties between duplicate listings; ambiguous
   matches nothing). Submissions are validated server-side: judgement counts must sum
-  to the note count, accuracy/grade are recomputed from the counts, and score/max
-  combo are bounded by the chart's theoretical ceiling (`difficulties.max_score`,
-  computed at parse time; legacy listings backfill it from the stored package on
-  first submission). Admins can delete scores from the beatmap page, the admin
+  to the note count, accuracy/grade are recomputed from the counts, score must fall
+  in the range those counts can produce (game scoring formula plus the chart's
+  hold allowance) and under the chart's theoretical ceiling
+  (`difficulties.max_score`, computed at parse time; legacy listings backfill it
+  from the stored package on first submission), max combo must match the counts
+  (Bad/Miss break combo; completed holds add to it), and only 1.00x plays without
+  Mirror/Random mods submit. Admins can delete scores from the beatmap page, the admin
   page's recent-scores list, or `DELETE /api/admin/scores/<id>`.
 - **Upload rules & copyright** — `/terms` page: every upload requires a rights
   attestation (you confirm you have the right to share the file), and the page

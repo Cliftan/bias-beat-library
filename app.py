@@ -50,6 +50,96 @@ SCORE_LIMIT_PER_HOUR = 120
 # JUDGEMENTS. Grade thresholds likewise (grade() never returns F).
 JUDGEMENT_WEIGHTS = {"Marvelous": 1.0, "Perfect": 0.95, "Great": 0.65,
                      "Good": 0.35, "Bad": 0.15, "Miss": 0.0}
+# Judgements that score and grow combo in the game (renderer/game.js
+# applyJudgement): Bad/Miss reset combo to 0 and add no score, even
+# though Bad still counts 0.15 toward accuracy.
+SCORING_JUDGEMENTS = ("Marvelous", "Perfect", "Great", "Good")
+# Mods the game reports (core/leaderboard.js sanitizeMods sends
+# {mirror, random, noFail} booleans; "no_fail" is accepted as a
+# spelling variant and a legacy list of names is tolerated).
+KNOWN_MODS = {"mirror", "random", "noFail", "no_fail"}
+# Mirror/Random change the chart itself, so those plays never submit
+# (the game already withholds them; this is the server-side check).
+CHART_ALTERING_MODS = {"mirror", "random"}
+
+
+def _mods_error(mods):
+    """Error string when a score submission's mods are not a shape the
+    game can send, else None. No-fail must be a boolean (or listed);
+    mirror/random enabled, unknown mods and non-boolean values are
+    rejected."""
+    if isinstance(mods, dict):
+        for name, value in mods.items():
+            if name not in KNOWN_MODS:
+                return f"Unknown mod: {name}."
+            if not isinstance(value, bool):
+                return "mods values must be booleans."
+            if value and name in CHART_ALTERING_MODS:
+                return ("Mirror / Random plays do not submit — "
+                        "leaderboards use the original chart.")
+        return None
+    if isinstance(mods, list):
+        for name in mods:
+            if not isinstance(name, str) or name not in KNOWN_MODS:
+                return "Unknown mod in mods list."
+            if name in CHART_ALTERING_MODS:
+                return ("Mirror / Random plays do not submit — "
+                        "leaderboards use the original chart.")
+        return None
+    return "mods must be a list or object."
+
+
+def _counts_score_range(counts, max_combo, note_count, hold_count,
+                        chart_max_score):
+    """(floor, ceiling) for score given the judgement counts.
+
+    Mirrors the game's scoring (renderer/game.js): a scoring judgement
+    adds round(weight * 1000 * (1 + min(combo, 500) / 500)) with combo
+    incremented first; Bad/Miss add nothing; a completed hold adds
+    +500 and combo+1; holding adds +30 per 120 ms tick.
+
+    Ceiling: the best ordering of the submitted counts (largest
+    weights at the largest combos), bounding the combo at the k-th
+    scoring hit by k + hold_count (every hold already completed —
+    generous, as in parsing._score_bounds) and by the submitted
+    max_combo, plus the chart's hold completion/tick allowance.
+    That allowance is chart_max_score minus its all-Marvelous
+    judgement part (= 500*holds + 30*ticks), so the counts ceiling
+    never exceeds the chart ceiling. A legacy chart whose hold_count
+    is unknown (-1, unparseable package) assumes every note is a
+    ~10 s hold, mirroring parsing.fallback_max_score. An all-Miss
+    play held and completed nothing, so its allowance is 0.
+
+    Floor: deliberately loose — half the no-combo base sum. The true
+    minimum is near that base sum, but scores only rank upward (a
+    too-low score harms nobody) and queued submissions can come from
+    an older client, so the floor only rejects absurd combinations
+    (e.g. a near-zero score with all-Marvelous counts) rather than
+    risking a legit play."""
+    weights = sorted(
+        JUDGEMENT_WEIGHTS[name]
+        for name in SCORING_JUDGEMENTS for _ in range(counts[name]))
+    base = sum(weight * 1000 for weight in weights)
+    if hold_count is None or hold_count < 0:
+        holds = note_count
+        allowance = 500 * holds + 30 * 83 * holds
+    else:
+        holds = min(hold_count, note_count)
+        all_marvelous = sum(
+            round(1000 * (1 + min(i + holds, 500) / 500))
+            for i in range(1, note_count + 1))
+        allowance = max(0, (chart_max_score or 0) - all_marvelous)
+    if counts["Miss"] >= note_count:
+        allowance = 0
+    combo_cap = max(1, max_combo)
+    judgement_ceiling = sum(
+        # JS Math.round is half-up; Python round() is banker's and
+        # could put the ceiling a point under a legit score.
+        math.floor(weight * 1000
+                   * (1 + min(k + holds, combo_cap, 500) / 500) + 0.5)
+        for k, weight in enumerate(weights, start=1))
+    return int(base // 2), judgement_ceiling + allowance
+
 
 # Every beatmaps column except file_blob. Listing/detail queries must
 # use this: SELECT b.* dragged each ~7 MB package blob into memory on
@@ -1602,7 +1692,12 @@ def create_app(config=None):
     def api_login():
         if not limiter.allow(f"auth:{request.remote_addr}", 20, 600):
             return jsonify({"error": "Too many attempts. Try again in a few minutes."}), 429
-        data = request.get_json(silent=True) or {}
+        try:
+            data = request.get_json(silent=True)
+        except RecursionError:  # absurdly nested JSON body
+            data = None
+        if not isinstance(data, dict):
+            return jsonify({"error": "Expected a JSON login."}), 422
         username = data.get("username")
         password = data.get("password")
         user = None
@@ -1666,7 +1761,10 @@ def create_app(config=None):
                              SCORE_LIMIT_PER_HOUR, 3600):
             return jsonify({"error": "Too many score submissions. "
                                      "Try again later."}), 429
-        data = request.get_json(silent=True)
+        try:
+            data = request.get_json(silent=True)
+        except RecursionError:  # absurdly nested JSON body
+            data = None
         if not isinstance(data, dict):
             return jsonify({"matched": False,
                             "error": "Expected a JSON score submission."}), 422
@@ -1704,17 +1802,24 @@ def create_app(config=None):
             return invalid("accuracy must be a number between 0 and 100.")
         if not isinstance(grade, str) or grade not in ("SS", "S", "A", "B", "C", "D"):
             return invalid("grade must be one of SS/S/A/B/C/D.")
-        if not isinstance(counts, dict) or any(
-                not is_int(counts.get(name, 0)) or counts.get(name, 0) < 0
-                for name in JUDGEMENT_WEIGHTS):
+        if not isinstance(counts, dict) \
+                or any(name not in JUDGEMENT_WEIGHTS for name in counts) \
+                or any(not is_int(counts.get(name, 0))
+                       or counts.get(name, 0) < 0
+                       for name in JUDGEMENT_WEIGHTS):
             return invalid("counts must map each judgement to a count.")
         counts = {name: counts.get(name, 0) for name in JUDGEMENT_WEIGHTS}
+        # Leaderboards are 1.00x only; the game withholds other rates
+        # client-side, this is the server-side check.
         if isinstance(rate, bool) or not isinstance(rate, (int, float)) \
-                or not math.isfinite(rate) or not 0 < rate <= 10:
-            return invalid("rate must be a positive number.")
+                or not math.isfinite(rate) or abs(rate - 1.0) > 1e-9:
+            return invalid("Only 1.00x plays submit — rate must be 1.0.")
         if not isinstance(mods, (list, dict)) \
                 or len(json.dumps(mods)) > 2000:
             return invalid("mods must be a list or object.")
+        mods_error = _mods_error(mods)
+        if mods_error:
+            return invalid(mods_error)
 
         candidate = match_difficulty(title, artist, mapper, difficulty,
                                      keys, note_count)
@@ -1750,14 +1855,35 @@ def create_app(config=None):
         if grade != expected_grade:
             return invalid("grade does not match the accuracy/counts.",
                            matched=True)
+        # Backfill a legacy difficulty's max_score/hold_count first:
+        # the bounds below need the real hold count.
+        chart_max_score = ensure_max_score(candidate)
         hold_count = candidate["hold_count"]
-        combo_bound = candidate["note_count"] + (
-            hold_count if hold_count is not None and hold_count >= 0
-            else candidate["note_count"])
-        if max_combo > combo_bound:
-            return invalid("max_combo is higher than this chart allows.",
+        holds = hold_count if hold_count is not None and hold_count >= 0 \
+            else candidate["note_count"]  # unknown: assume all holds
+        # Combo grows only on scoring judgements and completed holds
+        # (a completed hold's head was not a Miss; Bad heads can still
+        # complete), and resets on every Bad/Miss and hold break (at
+        # most one break per hold). So max_combo is bounded above by
+        # scoring hits + completable holds — a full combo therefore
+        # requires 0 Bad/Miss — and below by the longest run the
+        # breaks can split the scoring hits into.
+        scoring_hits = sum(counts[name] for name in SCORING_JUDGEMENTS)
+        non_miss = candidate["note_count"] - counts["Miss"]
+        if max_combo > scoring_hits + min(holds, non_miss):
+            return invalid("max_combo does not match the judgement "
+                           "counts.", matched=True)
+        breaks = counts["Bad"] + counts["Miss"] + holds
+        if scoring_hits and max_combo < -(-scoring_hits // (breaks + 1)):
+            return invalid("max_combo does not match the judgement "
+                           "counts.", matched=True)
+        score_floor, score_ceiling = _counts_score_range(
+            counts, max_combo, candidate["note_count"], hold_count,
+            chart_max_score)
+        if not score_floor <= score <= score_ceiling:
+            return invalid("score does not match the judgement counts.",
                            matched=True)
-        if score > ensure_max_score(candidate):
+        if score > chart_max_score:
             return invalid("score is higher than this chart allows.",
                            matched=True)
 
