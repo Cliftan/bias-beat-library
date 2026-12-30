@@ -131,6 +131,10 @@ python -m pytest tests/ -q
 | `SEED_STARTER_CATALOG` | no | Set to `1` to seed the 6 starter sets from `seed_data/charts/` on boot. Default off: seeded starter rows are deleted on boot instead. |
 | `SQLITE_PATH` | no | SQLite file location (local dev only). |
 | `PORT` | no | Port for `python app.py` (gunicorn/Render set their own). |
+| `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` | no | Cloudflare R2 credentials; see `R2-MIGRATION.md`. |
+| `R2_ENABLED` | no | `1` turns R2 dual-write + presigned downloads on (needs the credentials above). Default off = DB blobs only. |
+| `R2_PRESIGN_TTL` | no | Presigned download URL lifetime in seconds (default 300, clamped 30–3600). |
+| `R2_DROP_BLOB_AFTER_UPLOAD` | no | Keep `0`: retain the DB blob as fallback after a verified R2 upload. See `R2-MIGRATION.md` before enabling. |
 
 See `.env.example`.
 
@@ -168,8 +172,10 @@ come back if `SEED_STARTER_CATALOG=1` is set in the environment.
 
 ## Known limitations
 
-- Files live in the DB as blobs — fine at this scale, but move to object storage
-  (e.g. Cloudflare R2) if uploads grow.
+- Files live in the DB as blobs by default. Optional Cloudflare R2
+  dual-write + presigned downloads are implemented but off until enabled —
+  see `R2-MIGRATION.md` (note: enabling R2 needs a payment method on the
+  Cloudflare account, even for the free tier).
 - No email verification or password reset yet.
 - Rate limiting is in-memory (single instance).
 - Render free tier cold starts.

@@ -120,6 +120,7 @@ class DB:
                 file_blob {blob},
                 file_size INTEGER NOT NULL DEFAULT 0,
                 file_hash TEXT,
+                file_r2_key TEXT,
                 content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
                 has_audio INTEGER NOT NULL DEFAULT 0,
                 audio_name TEXT,
@@ -204,6 +205,37 @@ class DB:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )""",
+            # Monthly Cloudflare R2 usage counters for the free-tier
+            # guardrails (r2_guard.py). One row per UTC month; ops are
+            # reserved before the R2 call so caps cannot be raced.
+            """CREATE TABLE IF NOT EXISTS r2_usage_monthly (
+                month TEXT PRIMARY KEY,
+                class_a_ops INTEGER NOT NULL DEFAULT 0,
+                class_b_ops INTEGER NOT NULL DEFAULT 0,
+                presigned_downloads INTEGER NOT NULL DEFAULT 0,
+                put_ops INTEGER NOT NULL DEFAULT 0,
+                head_ops INTEGER NOT NULL DEFAULT 0,
+                bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+                blocked_writes INTEGER NOT NULL DEFAULT 0,
+                blocked_downloads INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT
+            )""",
+            # Per-user daily upload quota counters (upload_guard.py).
+            f"""CREATE TABLE IF NOT EXISTS upload_usage_daily (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                day TEXT NOT NULL,
+                uploads INTEGER NOT NULL DEFAULT 0,
+                bytes INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, day)
+            )""",
+            # Deduped admin alerts: quota hits, storage/R2 warnings.
+            f"""CREATE TABLE IF NOT EXISTS admin_alerts (
+                id {pk},
+                kind TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0
+            )""",
             f"""CREATE TABLE IF NOT EXISTS pending_uploads (
                 id {pk},
                 token TEXT NOT NULL UNIQUE,
@@ -250,6 +282,12 @@ class DB:
             # SHA-256 of the stored package; bulk-upload duplicate
             # detection. NULL on legacy rows until boot backfill.
             "file_hash": "TEXT",
+            # Cloudflare R2 object key for the package (see
+            # r2_storage.py / R2-MIGRATION.md). NULL = blob-only row;
+            # downloads use the key only when R2 is enabled, else
+            # fall back to file_blob. preview/cover keys may follow
+            # the same pattern later.
+            "file_r2_key": "TEXT",
         },
         "difficulties": {
             # 0 = legacy; lazily backfilled from the stored package

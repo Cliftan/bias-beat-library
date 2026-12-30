@@ -3,6 +3,9 @@
 Catalog, accounts, uploads, favourites, reports and admin moderation.
 Postgres when DATABASE_URL is set (Neon), SQLite otherwise.
 Uploaded packages are stored as DB blobs (Render's disk is ephemeral).
+When Cloudflare R2 is enabled (see R2-MIGRATION.md) new/replaced
+packages are dual-written to R2 and downloads redirect to a short-lived
+presigned URL; the DB blob stays as fallback until explicitly dropped.
 """
 import gc
 import hashlib
@@ -29,7 +32,10 @@ from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
                      build_package_cover, extract_package_audio,
                      fallback_max_score, find_package_audio,
                      make_preview_clip, parse_upload)
+from r2_guard import GuardConfig, R2Guard
+from r2_storage import R2Client, R2Config, R2Error, package_key
 from seed import seed_catalog
+from upload_guard import UploadGuard, UploadGuardConfig
 
 CATEGORIES = ["K-Pop", "Community", "Other"]
 DIFFICULTY_FILTERS = ["Trainee", "Debut", "Comeback", "Encore"]
@@ -511,6 +517,51 @@ def create_app(config=None):
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER_EXTERNAL_URL", "").startswith("https")),
         ADMIN_USERNAME=os.environ.get("ADMIN_USERNAME", ""),
+        # Cloudflare R2 package storage (R2-MIGRATION.md). Off unless
+        # R2_ENABLED is truthy AND all credentials are set; with R2
+        # off every path below is the original DB-blob behaviour.
+        R2_ACCOUNT_ID=os.environ.get("R2_ACCOUNT_ID", ""),
+        R2_ACCESS_KEY_ID=os.environ.get("R2_ACCESS_KEY_ID", ""),
+        R2_SECRET_ACCESS_KEY=os.environ.get("R2_SECRET_ACCESS_KEY", ""),
+        R2_BUCKET=os.environ.get("R2_BUCKET", ""),
+        R2_ENABLED=os.environ.get("R2_ENABLED", ""),
+        R2_PRESIGN_TTL=os.environ.get("R2_PRESIGN_TTL", "300"),
+        # Default 0: keep the DB blob as fallback/rollback even after
+        # a verified R2 upload. See R2-MIGRATION.md before enabling.
+        R2_DROP_BLOB_AFTER_UPLOAD=os.environ.get(
+            "R2_DROP_BLOB_AFTER_UPLOAD", "0"),
+        # Free-tier guardrails (r2_guard.py): hard caps at 90% of
+        # the R2 free allowance, warnings at 70%. Blocked R2 writes/
+        # downloads fall back to DB blobs. Keep enabled.
+        R2_GUARD_ENABLED=os.environ.get("R2_GUARD_ENABLED", "1"),
+        R2_GUARD_STORAGE_WARN_BYTES=os.environ.get(
+            "R2_GUARD_STORAGE_WARN_BYTES", ""),
+        R2_GUARD_STORAGE_HARD_BYTES=os.environ.get(
+            "R2_GUARD_STORAGE_HARD_BYTES", ""),
+        R2_GUARD_CLASS_A_WARN=os.environ.get("R2_GUARD_CLASS_A_WARN", ""),
+        R2_GUARD_CLASS_A_HARD=os.environ.get("R2_GUARD_CLASS_A_HARD", ""),
+        R2_GUARD_CLASS_B_WARN=os.environ.get("R2_GUARD_CLASS_B_WARN", ""),
+        R2_GUARD_CLASS_B_HARD=os.environ.get("R2_GUARD_CLASS_B_HARD", ""),
+        # Upload abuse protections (upload_guard.py).
+        UPLOAD_DAILY_COUNT=os.environ.get("UPLOAD_DAILY_COUNT", ""),
+        UPLOAD_DAILY_BYTES=os.environ.get("UPLOAD_DAILY_BYTES", ""),
+        UPLOAD_NEW_ACCOUNT_DAYS=os.environ.get(
+            "UPLOAD_NEW_ACCOUNT_DAYS", ""),
+        UPLOAD_NEW_DAILY_COUNT=os.environ.get(
+            "UPLOAD_NEW_DAILY_COUNT", ""),
+        UPLOAD_NEW_DAILY_BYTES=os.environ.get(
+            "UPLOAD_NEW_DAILY_BYTES", ""),
+        UPLOAD_HOURLY_COUNT=os.environ.get("UPLOAD_HOURLY_COUNT", ""),
+        UPLOAD_NEW_HOURLY_COUNT=os.environ.get(
+            "UPLOAD_NEW_HOURLY_COUNT", ""),
+        UPLOAD_MAX_DURATION_SEC=os.environ.get(
+            "UPLOAD_MAX_DURATION_SEC", ""),
+        UPLOAD_GLOBAL_WARN_BYTES=os.environ.get(
+            "UPLOAD_GLOBAL_WARN_BYTES", ""),
+        UPLOAD_GLOBAL_HARD_BYTES=os.environ.get(
+            "UPLOAD_GLOBAL_HARD_BYTES", ""),
+        # Injectable client for tests; None = build from the env above.
+        R2_CLIENT=None,
         # None = decide from SEED_STARTER_CATALOG env (default off).
         SEED_STARTER_CATALOG=None,
         TESTING=False,
@@ -518,6 +569,17 @@ def create_app(config=None):
     if config:
         app.config.update(config)
 
+    _r2_boot = R2Config(
+        account_id=app.config.get("R2_ACCOUNT_ID"),
+        access_key_id=app.config.get("R2_ACCESS_KEY_ID"),
+        secret_access_key=app.config.get("R2_SECRET_ACCESS_KEY"),
+        bucket=app.config.get("R2_BUCKET"),
+        enabled=app.config.get("R2_ENABLED"))
+    if (_r2_boot.enabled_flag and not _r2_boot.configured
+            and app.config.get("R2_CLIENT") is None):
+        app.logger.warning(
+            "R2_ENABLED is set but %s missing; serving DB blobs only",
+            ", ".join(_r2_boot.missing()))
     db = DB(database_url=app.config.get("DATABASE_URL"),
             sqlite_path=app.config.get("SQLITE_PATH"))
     app.extensions["db"] = db
@@ -650,6 +712,121 @@ def create_app(config=None):
                         d["note_count"], d.get("max_score", 0),
                         d.get("hold_count", -1)))
 
+    def r2_settings():
+        """Current R2 config from app.config (read per-request so a
+        config flip / test injection takes effect without rebuild)."""
+        return R2Config(
+            account_id=app.config.get("R2_ACCOUNT_ID"),
+            access_key_id=app.config.get("R2_ACCESS_KEY_ID"),
+            secret_access_key=app.config.get("R2_SECRET_ACCESS_KEY"),
+            bucket=app.config.get("R2_BUCKET"),
+            enabled=app.config.get("R2_ENABLED"),
+            presign_ttl=app.config.get("R2_PRESIGN_TTL"),
+            drop_blob_after_upload=app.config.get(
+                "R2_DROP_BLOB_AFTER_UPLOAD"))
+
+    def r2_client(settings=None):
+        """The R2 client to use, or None when R2 is off/misconfigured.
+        Returning None always means 'use the DB blob' — R2 problems
+        must never break uploads or downloads."""
+        settings = settings or r2_settings()
+        injected = app.config.get("R2_CLIENT")
+        if injected is not None:
+            return injected if settings.enabled_flag else None
+        if not settings.enabled:
+            return None
+        return R2Client(settings)
+
+    def r2_guard():
+        return R2Guard(db, GuardConfig.from_mapping(app.config))
+
+    def r2_guard_log(context):
+        """Log warn/hard guard levels so Render logs show approach."""
+        try:
+            status = r2_guard().status()
+        except Exception:
+            return
+        if status["level"] != "ok":
+            upload_guard().alert(
+                f"r2_guard_{status['level']}",
+                f"R2 guard {status['level']} ({context}): storage "
+                f"{status['storage_bytes_catalogued']}/"
+                f"{status['storage_hard_bytes']}, Class A "
+                f"{status['class_a_ops']}/{status['class_a_hard']}, "
+                f"Class B {status['class_b_ops']}/"
+                f"{status['class_b_hard']}.")
+            app.logger.warning(
+                "R2 guard %s (%s): storage=%s/%s class_a=%s/%s "
+                "class_b=%s/%s blocked_writes=%s blocked_downloads=%s",
+                status["level"], context,
+                status["storage_bytes_catalogued"],
+                status["storage_hard_bytes"], status["class_a_ops"],
+                status["class_a_hard"], status["class_b_ops"],
+                status["class_b_hard"], status["blocked_writes"],
+                status["blocked_downloads"])
+
+    def upload_guard():
+        return UploadGuard(db, UploadGuardConfig.from_mapping(app.config))
+
+    def upload_rate_ok():
+        """Hourly rate limit; admins exempt, new accounts tighter."""
+        limits = upload_guard().limits_for(g.user)
+        if limits["admin_exempt"]:
+            return True
+        return limiter.allow(f"upload:{g.user['id']}",
+                             limits["hourly_count"], 3600)
+
+    def validate_package(parsed, data, digest, replacing_id=None):
+        """Duration + exact-duplicate checks. Error string or None."""
+        max_dur = upload_guard().config.max_duration_sec
+        if int(parsed.get("length_sec") or 0) > max_dur:
+            return (f"That song is too long ({parsed['length_sec']}s; "
+                    f"{max_dur}s max).")
+        # Exact duplicate by the same owner is rejected; another
+        # mapper may legitimately list the identical package (the
+        # leaderboard disambiguates by mapper), and content-addressed
+        # R2 storage dedupes the bytes either way.
+        row = db.query_one(
+            "SELECT id FROM beatmaps WHERE file_hash = ?"
+            " AND owner_id = ? ORDER BY id ASC LIMIT 1",
+            (digest, g.user["id"]))
+        if row and row["id"] != replacing_id:
+            return "You already uploaded that exact package."
+        return None
+
+    def store_package_r2(data, digest, content_type):
+        """Dual-write a package to R2 when enabled.
+
+        Returns (file_r2_key, blob_bytes_to_store). On any R2 failure
+        returns (None, data): the upload still succeeds blob-only and
+        downloads keep working. The blob is dropped only when
+        R2_DROP_BLOB_AFTER_UPLOAD is on AND the object verified
+        (HEAD size + sha256 metadata) after the PUT.
+        """
+        settings = r2_settings()
+        client = r2_client(settings)
+        if client is None:
+            return None, data
+        key = package_key(digest)
+        allowed, reason = r2_guard().reserve_write(key, len(data))
+        if not allowed:
+            app.logger.warning(
+                "R2 guard blocked dual-write (%s); storing DB blob only",
+                reason)
+            r2_guard_log("blocked write")
+            return None, data
+        try:
+            client.put_object(key, data, content_type=content_type,
+                              sha256_hex=digest)
+            if not client.verify_object(key, len(data), digest):
+                raise R2Error(f"R2 verify failed for {key}")
+        except Exception as exc:  # R2 must never fail an upload
+            app.logger.warning(
+                "R2 dual-write failed (%s); storing DB blob only", exc)
+            return None, data
+        r2_guard_log("after write")
+        return key, (None if settings.drop_blob_after_upload else data)
+
     def publish_beatmap(owner_id, mapper_name, parsed, file_name, data,
                         title, artist, genre, category, tags, description="",
                         digest=None):
@@ -660,21 +837,24 @@ def create_app(config=None):
             audio = find_package_audio(data)
         clip = build_preview_clip(data, audio, parsed["length_sec"])
         cover_blob, cover_mime, cover_size, cover_hash = cover_columns(db, data)
+        digest = digest or hashlib.sha256(data).hexdigest()
+        content_type = CONTENT_TYPES.get(parsed["ext"],
+                                         "application/octet-stream")
+        r2_key, blob_data = store_package_r2(data, digest, content_type)
         bid = db.insert(
             "INSERT INTO beatmaps (owner_id, mapper_name, title, artist, genre, category,"
             " tags, description, bpm, length_sec, file_name, file_blob, file_size,"
-            " file_hash, content_type, has_audio, audio_name, audio_mime, audio_size,"
+            " file_hash, file_r2_key, content_type, has_audio, audio_name, audio_mime, audio_size,"
             " audio_checked, preview_blob, preview_size, preview_checked,"
             " cover_blob, cover_mime, cover_size, cover_hash, cover_checked,"
             " external_url, seed_key, hidden, downloads,"
             " created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,"
             " ?, ?, 1, ?, ?, ?, ?, 1, NULL, NULL, 0, 0, ?, ?)",
             (owner_id, mapper_name, title, artist, genre, category, tags,
              description, parsed["bpm"], parsed["length_sec"], file_name,
-             db.blob(data), len(data),
-             digest or hashlib.sha256(data).hexdigest(),
-             CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
+             db.blob(blob_data), len(data),
+             digest, r2_key, content_type,
              1 if audio else 0,
              audio["name"] if audio else None,
              audio["mime"] if audio else None,
@@ -923,11 +1103,16 @@ def create_app(config=None):
         cover_blob, cover_mime, cover_size, cover_hash = cover_columns(db, data)
         genre = parsed["genre"][:60] or existing["genre"]
         tags = merge_tags(parsed["tags"], shared_tags) or existing["tags"]
+        content_type = CONTENT_TYPES.get(parsed["ext"],
+                                         "application/octet-stream")
+        # On R2 failure r2_key is None and the new blob is stored, so
+        # downloads never point at the previous package's object.
+        r2_key, blob_data = store_package_r2(data, digest, content_type)
         db.execute(
             "UPDATE beatmaps SET mapper_name = ?, title = ?, artist = ?,"
             " genre = ?, category = ?, tags = ?, bpm = ?, length_sec = ?,"
             " file_name = ?, file_blob = ?, file_size = ?, file_hash = ?,"
-            " content_type = ?, has_audio = ?, audio_name = ?,"
+            " file_r2_key = ?, content_type = ?, has_audio = ?, audio_name = ?,"
             " audio_mime = ?, audio_size = ?, audio_checked = 1,"
             " preview_blob = ?, preview_size = ?, preview_checked = 1,"
             " cover_blob = ?, cover_mime = ?, cover_size = ?,"
@@ -936,8 +1121,7 @@ def create_app(config=None):
             (mapper_name, parsed["title"][:200] or "Untitled",
              parsed["artist"][:200], genre, category, tags,
              parsed["bpm"], parsed["length_sec"], file_name,
-             db.blob(data), len(data), digest,
-             CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
+             db.blob(blob_data), len(data), digest, r2_key, content_type,
              1 if audio else 0,
              audio["name"] if audio else None,
              audio["mime"] if audio else None,
@@ -1111,16 +1295,53 @@ def create_app(config=None):
 
     @app.route("/beatmaps/<int:bid>/download")
     def beatmap_download(bid):
+        # Metadata only first: when R2 serves the file the ~7 MB blob
+        # is never loaded, and the hidden/visibility check always
+        # runs before any presigned URL is minted.
         bm = visible_or_404(db.query_one(
-            "SELECT id, owner_id, hidden, file_name, content_type, file_blob"
-            " FROM beatmaps WHERE id = ?", (bid,)))
-        if not bm["file_blob"]:
+            "SELECT id, owner_id, hidden, file_name, content_type,"
+            " file_r2_key FROM beatmaps WHERE id = ?", (bid,)))
+        name = bm["file_name"] or "beatmap.biasbeatset"
+        mime = bm["content_type"] or "application/octet-stream"
+        client = r2_client() if bm["file_r2_key"] else None
+        if client is not None:
+            allowed, reason = r2_guard().reserve_download()
+            if not allowed:
+                app.logger.warning(
+                    "R2 guard blocked presigned download (%s); "
+                    "serving DB blob", reason)
+                r2_guard_log("blocked download")
+                client = None
+        if client is not None:
+            try:
+                url = client.presigned_get_url(
+                    bm["file_r2_key"], download_name=name,
+                    content_type=mime)
+            except Exception as exc:
+                # Signing is local; failure means bad config. Fall
+                # through to the blob rather than erroring.
+                app.logger.warning(
+                    "R2 presign failed (%s); falling back to DB blob",
+                    exc)
+                url = None
+            if url:
+                db.execute(
+                    "UPDATE beatmaps SET downloads = downloads + 1"
+                    " WHERE id = ?", (bid,))
+                resp = redirect(url, code=302)
+                # The presigned URL is a bearer credential until it
+                # expires (and may be for a hidden map): never let a
+                # shared cache store the redirect.
+                resp.headers["Cache-Control"] = "private, no-store"
+                return resp
+        row = db.query_one(
+            "SELECT file_blob FROM beatmaps WHERE id = ?", (bid,))
+        if not row or not row["file_blob"]:
             abort(404)
         db.execute("UPDATE beatmaps SET downloads = downloads + 1 WHERE id = ?", (bid,))
-        data, name = bm["file_blob"], bm["file_name"]
-        mime = bm["content_type"] or "application/octet-stream"
-        del bm
-        return blob_response(data, mime, name or "beatmap.biasbeatset", True)
+        data = row["file_blob"]
+        del row, bm
+        return blob_response(data, mime, name, True)
 
     @app.route("/beatmaps/<int:bid>/preview")
     def beatmap_preview(bid):
@@ -1249,7 +1470,7 @@ def create_app(config=None):
     def upload():
         if request.method == "POST":
             check_csrf()
-            if not limiter.allow(f"upload:{g.user['id']}", UPLOAD_LIMIT_PER_HOUR, 3600):
+            if not upload_rate_ok():
                 flash("Upload limit reached for now. Try again later.", "error")
                 return render_template("upload.html"), 429
             file = request.files.get("file")
@@ -1270,6 +1491,11 @@ def create_app(config=None):
                 parsed = parse_upload(file.filename, data)
             except UploadError as exc:
                 flash(str(exc), "error")
+                return render_template("upload.html")
+            error = validate_package(
+                parsed, data, hashlib.sha256(data).hexdigest())
+            if error:
+                flash(error, "error")
                 return render_template("upload.html")
             token = secrets.token_urlsafe(24)
             db.execute("DELETE FROM pending_uploads WHERE user_id = ?", (g.user["id"],))
@@ -1305,6 +1531,15 @@ def create_app(config=None):
             category = request.form.get("category") or "Community"
             if category not in CATEGORIES:
                 category = "Community"
+            allowed, reason = upload_guard().reserve(
+                g.user, len(pending["file_blob"]),
+                digest=hashlib.sha256(
+                    bytes(pending["file_blob"])).hexdigest())
+            if not allowed:
+                flash(reason, "error")
+                return render_template("confirm.html", parsed=parsed,
+                                       token=token,
+                                       file_name=pending["file_name"]), 429
             bid = publish_beatmap(
                 g.user["id"], g.user["username"], parsed, pending["file_name"],
                 pending["file_blob"], title, artist, genre, category,
@@ -1409,9 +1644,10 @@ def create_app(config=None):
             if sum(item["size"] for item in plan) > MAX_BULK_BYTES:
                 return fail(f"Batch exceeds the {MAX_BULK_BYTES // (1024 * 1024)}"
                             " MB total limit — split it into smaller batches.")
-            if plan and not limiter.allow(f"upload:{g.user['id']}",
-                                          UPLOAD_LIMIT_PER_HOUR, 3600,
-                                          cost=len(plan)):
+            _limits = upload_guard().limits_for(g.user)
+            if plan and not _limits["admin_exempt"] and not limiter.allow(
+                    f"upload:{g.user['id']}", _limits["hourly_count"],
+                    3600, cost=len(plan)):
                 return fail("Upload limit reached for now. Try again later.", 429)
 
             for item in plan:
@@ -1435,8 +1671,20 @@ def create_app(config=None):
                     mapper = parsed["mapper"] or g.user["username"]
                     result["title"] = parsed["title"]
                     result["artist"] = parsed["artist"]
+                    max_dur = upload_guard().config.max_duration_sec
+                    if int(parsed.get("length_sec") or 0) > max_dur:
+                        raise UploadError(
+                            f"Song too long ({parsed['length_sec']}s; "
+                            f"{max_dur}s max).")
                     kind, existing = find_bulk_match(
                         g.user["id"], parsed, mapper, digest)
+                    if kind == "own" or kind is None:
+                        allowed, reason = upload_guard().reserve(
+                            g.user, len(data), digest=digest,
+                            replacing_id=(existing["id"]
+                                          if kind == "own" else None))
+                        if not allowed:
+                            raise UploadError(reason)
                     if kind in ("exact", "other"):
                         # Identical file, or someone else's listing:
                         # never touch it (admins included). Link only
@@ -1507,7 +1755,7 @@ def create_app(config=None):
             abort(403)
         if request.method == "POST":
             check_csrf()
-            if not limiter.allow(f"upload:{g.user['id']}", UPLOAD_LIMIT_PER_HOUR, 3600):
+            if not upload_rate_ok():
                 flash("Upload limit reached for now. Try again later.", "error")
                 return render_template("replace.html", bm=bm), 429
             if not request.form.get("rights"):
@@ -1523,21 +1771,37 @@ def create_app(config=None):
             except UploadError as exc:
                 flash(str(exc), "error")
                 return render_template("replace.html", bm=bm)
+            digest = hashlib.sha256(data).hexdigest()
+            error = validate_package(parsed, data, digest,
+                                     replacing_id=bid)
+            if error:
+                flash(error, "error")
+                return render_template("replace.html", bm=bm)
+            allowed, reason = upload_guard().reserve(
+                g.user, len(data), digest=digest, replacing_id=bid)
+            if not allowed:
+                flash(reason, "error")
+                return render_template("replace.html", bm=bm), 429
             audio = parsed.get("audio")
             clip = build_preview_clip(data, audio, parsed["length_sec"])
             cover_blob, cover_mime, cover_size, cover_hash = \
                 cover_columns(db, data)
+            content_type = CONTENT_TYPES.get(
+                parsed["ext"], "application/octet-stream")
+            # As in bulk update: R2 failure clears the key and stores
+            # the new blob, never leaving the old object referenced.
+            r2_key, blob_data = store_package_r2(data, digest,
+                                                 content_type)
             db.execute(
                 "UPDATE beatmaps SET file_name = ?, file_blob = ?, file_size = ?,"
-                " file_hash = ?, content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
+                " file_hash = ?, file_r2_key = ?, content_type = ?, bpm = ?, length_sec = ?, has_audio = ?,"
                 " audio_name = ?, audio_mime = ?, audio_size = ?, audio_checked = 1,"
                 " preview_blob = ?, preview_size = ?, preview_checked = 1,"
                 " cover_blob = ?, cover_mime = ?, cover_size = ?,"
                 " cover_hash = ?, cover_checked = 1,"
                 " updated_at = ? WHERE id = ?",
-                (os.path.basename(file.filename), db.blob(data), len(data),
-                 hashlib.sha256(data).hexdigest(),
-                 CONTENT_TYPES.get(parsed["ext"], "application/octet-stream"),
+                (os.path.basename(file.filename), db.blob(blob_data),
+                 len(data), digest, r2_key, content_type,
                  parsed["bpm"], parsed["length_sec"],
                  1 if audio else 0,
                  audio["name"] if audio else None,
@@ -1652,7 +1916,29 @@ def create_app(config=None):
             " JOIN beatmaps b ON b.id = s.beatmap_id"
             " ORDER BY s.updated_at DESC, s.id DESC LIMIT 20")
         return render_template("admin.html", reports=reports, maps=maps,
-                               recent_scores=recent_scores)
+                               recent_scores=recent_scores,
+                               r2_usage=r2_guard().status(),
+                               upload_usage=upload_guard().status(),
+                               r2_enabled=r2_settings().enabled_flag)
+
+    @app.route("/admin/r2-usage.json")
+    @admin_required
+    def admin_r2_usage():
+        """Internal R2 counters vs free-tier guard caps (admin)."""
+        status = r2_guard().status()
+        status["r2_enabled_flag"] = r2_settings().enabled_flag
+        status["r2_configured"] = r2_settings().configured
+        resp = jsonify(status)
+        resp.headers["Cache-Control"] = "private, no-store"
+        return resp
+
+    @app.route("/admin/alerts/<int:aid>/resolve", methods=["POST"])
+    @admin_required
+    def resolve_alert(aid):
+        check_csrf()
+        db.execute("UPDATE admin_alerts SET resolved = 1 WHERE id = ?",
+                   (aid,))
+        return redirect(url_for("admin"))
 
     @app.route("/admin/beatmaps/<int:bid>/toggle-hidden", methods=["POST"])
     @admin_required

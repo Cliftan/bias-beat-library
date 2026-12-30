@@ -19,3 +19,23 @@ services:
         value: Cliftan
       - key: DATABASE_URL
         sync: false
+      # Cloudflare R2 package storage (R2-MIGRATION.md). Inert until
+      # the credentials are set in the dashboard AND R2_ENABLED=1.
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_ENABLED
+        value: "0"
+      - key: R2_PRESIGN_TTL
+        value: "300"
+      - key: R2_DROP_BLOB_AFTER_UPLOAD
+        value: "0"
+      # Guardrails default on in code; set explicitly so the
+      # dashboard shows the safety posture.
+      - key: R2_GUARD_ENABLED
+        value: "1"

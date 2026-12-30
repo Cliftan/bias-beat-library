@@ -1,5 +1,19 @@
 {% extends "base.html" %}{% block title %}Admin · Bias Beat Library{% endblock %}
 {% block content %}<p class="eyebrow">Backstage</p><h1>Admin</h1>
+<h2>R2 usage guard</h2>
+<p class="muted">Level: <strong>{{ r2_usage.level }}</strong> · month {{ r2_usage.month }} · R2 enabled flag: {{ 'on' if r2_enabled else 'off' }} · guard: {{ 'on' if r2_usage.guard_enabled else 'OFF' }}<br>
+Storage catalogued: {{ '{:,}'.format(r2_usage.storage_bytes_catalogued) }} / hard {{ '{:,}'.format(r2_usage.storage_hard_bytes) }} bytes (warn {{ '{:,}'.format(r2_usage.storage_warn_bytes) }})<br>
+Class A ops: {{ '{:,}'.format(r2_usage.class_a_ops) }} / hard {{ '{:,}'.format(r2_usage.class_a_hard) }} · Class B ops: {{ '{:,}'.format(r2_usage.class_b_ops) }} / hard {{ '{:,}'.format(r2_usage.class_b_hard) }}<br>
+Presigned downloads: {{ '{:,}'.format(r2_usage.presigned_downloads) }} · blocked writes: {{ r2_usage.blocked_writes }} · blocked downloads: {{ r2_usage.blocked_downloads }}<br>
+{{ r2_usage.note }} JSON: <a href="{{ url_for('admin_r2_usage') }}">/admin/r2-usage.json</a></p>
+<h2>Upload guard</h2>
+<p class="muted">Global storage: <strong>{{ upload_usage.level }}</strong> {{ '{:,}'.format(upload_usage.global_storage_bytes) }} / hard {{ '{:,}'.format(upload_usage.global_hard_bytes) }} bytes (warn {{ '{:,}'.format(upload_usage.global_warn_bytes) }})<br>
+Daily quota: {{ upload_usage.daily_count }} files / {{ upload_usage.daily_bytes // 1048576 }} MB · new accounts (&lt;{{ upload_usage.new_account_days }}d): {{ upload_usage.new_daily_count }} / {{ upload_usage.new_daily_bytes // 1048576 }} MB · max duration {{ upload_usage.max_duration_sec }}s</p>
+{% if upload_usage.open_alerts %}<table class="diffs"><tr><th>Alert</th><th>Message</th><th>When</th><th></th></tr>
+{% for a in upload_usage.open_alerts %}<tr><td>{{ a.kind }}</td><td>{{ a.message }}</td><td>{{ a.created_at[:10] }}</td>
+<td><form method="post" action="{{ url_for('resolve_alert', aid=a.id) }}" class="inline">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="linkbtn" type="submit">Resolve</button></form></td></tr>{% endfor %}</table>{% endif %}
 <h2>Reports</h2>
 {% if reports %}<table class="diffs"><tr><th>Beatmap</th><th>Reporter</th><th>Reason</th><th>Status</th><th></th></tr>
 {% for r in reports %}<tr>
