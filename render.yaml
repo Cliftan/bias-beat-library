@@ -30,7 +30,7 @@ services:
       - key: R2_BUCKET
         sync: false
       - key: R2_ENABLED
-        value: "0"
+        value: "1"
       - key: R2_PRESIGN_TTL
         value: "300"
       - key: R2_DROP_BLOB_AFTER_UPLOAD
