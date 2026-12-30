@@ -514,3 +514,89 @@ def test_migration_hash_mismatch_skipped(tmp_path):
     assert stats["errors"] == 1
     assert fake.puts == []
     assert row_for(app, bid)["file_r2_key"] is None
+
+
+# ---------- admin in-server migration endpoint ----------
+
+def test_admin_r2_migrate_endpoint(tmp_path):
+    """Blob-only rows migrate via POST /admin/r2-migrate (server env),
+    in clamped batches; downloads then redirect; blobs kept."""
+    fake = FakeR2()
+    app = make_app(tmp_path, fake=fake, R2_ENABLED="")
+    admin = app.test_client()
+    register(admin, username="Cliftan")  # ADMIN_USERNAME -> admin
+    bids = []
+    for title in ("Mig One", "Mig Two"):
+        pkg = make_biasbeatset(title, "Artist M", creator="Cliftan")
+        bids.append(upload_and_publish(admin, pkg, "song.biasbeatset"))
+    assert all(row_for(app, b)["file_r2_key"] is None for b in bids)
+
+    # Non-admin and anonymous are refused; CSRF is enforced.
+    other = app.test_client()
+    register(other, username="notadmin")
+    assert other.post("/admin/r2-migrate", data={
+        "csrf_token": csrf(other), "format": "json"}).status_code == 403
+    assert app.test_client().post("/admin/r2-migrate", data={
+        "format": "json"}).status_code == 403
+    assert admin.post("/admin/r2-migrate", data={
+        "format": "json"}).status_code == 400
+
+    # R2 still off: explicit 409, nothing keyed.
+    resp = admin.post("/admin/r2-migrate", data={
+        "csrf_token": csrf(admin), "format": "json"})
+    assert resp.status_code == 409
+    assert resp.json["migration"]["remaining"] == 2
+    assert fake.puts == []
+
+    # Flip on (as the dashboard env flip does) and migrate 1/batch.
+    app.config["R2_ENABLED"] = "1"
+    resp = admin.post("/admin/r2-migrate", data={
+        "csrf_token": csrf(admin), "format": "json", "limit": "1"})
+    assert resp.status_code == 200
+    assert resp.json["uploaded"] == 1 and resp.json["remaining"] == 1
+    resp = admin.post("/admin/r2-migrate", data={
+        "csrf_token": csrf(admin), "format": "json", "limit": "99"})
+    assert resp.json["uploaded"] == 1 and resp.json["remaining"] == 0
+    # Idempotent: nothing left to do, no extra PUTs.
+    resp = admin.post("/admin/r2-migrate", data={
+        "csrf_token": csrf(admin), "format": "json"})
+    assert resp.json["processed"] == 0 and resp.json["remaining"] == 0
+    assert len(fake.puts) == 2
+
+    for bid in bids:
+        row = row_for(app, bid)
+        assert row["file_r2_key"] == package_key(
+            hashlib.sha256(bytes(row["file_blob"])).hexdigest())
+        assert row["file_blob"]  # fallback kept
+        resp = admin.get(f"/beatmaps/{bid}/download")
+        assert resp.status_code == 302
+        assert resp.headers["Location"].startswith(
+            "https://fake-r2.example/packages/")
+
+    # Usage JSON carries migration counts, no secrets.
+    usage = admin.get("/admin/r2-usage.json").json
+    assert usage["migration"] == {"total": 2, "keyed": 2,
+                                   "remaining": 0}
+    # Admin page shows the button/status.
+    html = admin.get("/admin").data.decode()
+    assert "Migrate existing packages to R2" in html
+    assert "2 of 2 package(s) in R2" in html
+
+
+def test_admin_r2_migrate_error_row_keeps_blob(tmp_path):
+    fake = FakeR2(fail_verify=True)
+    app = make_app(tmp_path, fake=fake, R2_ENABLED="")
+    admin = app.test_client()
+    register(admin, username="Cliftan")
+    pkg = make_biasbeatset("Mig Fail", "Artist M", creator="Cliftan")
+    bid = upload_and_publish(admin, pkg, "song.biasbeatset")
+    app.config["R2_ENABLED"] = "1"
+    resp = admin.post("/admin/r2-migrate", data={
+        "csrf_token": csrf(admin), "format": "json"})
+    assert resp.status_code == 200
+    assert resp.json["errors"] == 1 and resp.json["remaining"] == 1
+    row = row_for(app, bid)
+    assert row["file_r2_key"] is None
+    assert bytes(row["file_blob"]) == pkg
+    resp = admin.get(f"/beatmaps/{bid}/download")
+    assert resp.status_code == 200 and resp.data == pkg

@@ -33,6 +33,7 @@ from parsing import (ALLOWED_EXTS, CONTENT_TYPES, MAX_UPLOAD_BYTES, UploadError,
                      fallback_max_score, find_package_audio,
                      make_preview_clip, parse_upload)
 from r2_guard import GuardConfig, R2Guard
+from r2_migrate import migrate_batch, migration_status
 from r2_storage import R2Client, R2Config, R2Error, package_key
 from seed import seed_catalog
 from upload_guard import UploadGuard, UploadGuardConfig
@@ -1919,6 +1920,7 @@ def create_app(config=None):
                                recent_scores=recent_scores,
                                r2_usage=r2_guard().status(),
                                upload_usage=upload_guard().status(),
+                               r2_migration=migration_status(db),
                                r2_enabled=r2_settings().enabled_flag)
 
     @app.route("/admin/r2-usage.json")
@@ -1928,9 +1930,62 @@ def create_app(config=None):
         status = r2_guard().status()
         status["r2_enabled_flag"] = r2_settings().enabled_flag
         status["r2_configured"] = r2_settings().configured
+        status["migration"] = migration_status(db)
         resp = jsonify(status)
         resp.headers["Cache-Control"] = "private, no-store"
         return resp
+
+
+    @app.route("/admin/r2-migrate", methods=["POST"])
+    @admin_required
+    def admin_r2_migrate():
+        """Migrate a small batch of blob-only packages to R2.
+
+        Runs server-side with the service's own R2_* env vars, so
+        existing packages can move without copying credentials to a
+        laptop. Batch size is clamped small (each package is several
+        MB: PUT + verify HEAD); the admin page loops this endpoint
+        until ``remaining`` is 0. Idempotent and blob-preserving —
+        see r2_migrate.py. JSON when asked (``format=json`` or an
+        Accept: application/json header), else flash + redirect.
+        """
+        check_csrf()
+        wants_json = (request.form.get("format") == "json"
+                      or request.accept_mimetypes.best
+                      == "application/json")
+        settings = r2_settings()
+        client = r2_client(settings)
+        if client is None:
+            msg = ("R2 is not enabled/configured on this service; "
+                   "nothing migrated.")
+            if wants_json:
+                resp = jsonify({"error": msg,
+                                "migration": migration_status(db)})
+                resp.headers["Cache-Control"] = "private, no-store"
+                return resp, 409
+            flash(msg, "error")
+            return redirect(url_for("admin"))
+        try:
+            limit = int(request.form.get("limit") or 3)
+        except (TypeError, ValueError):
+            limit = 3
+        limit = max(1, min(limit, 5))
+        lines = []
+        stats = migrate_batch(db, client, r2_guard(), limit=limit,
+                              log=lines.append)
+        for line in lines:
+            app.logger.info("r2-migrate %s", line)
+        r2_guard_log("after admin migration batch")
+        if wants_json:
+            resp = jsonify(stats)
+            resp.headers["Cache-Control"] = "private, no-store"
+            return resp
+        flash(
+            "R2 migration batch: {uploaded} uploaded, {already_ok} "
+            "already in R2, {errors} errors, {blocked} blocked; "
+            "{remaining} package(s) still blob-only.".format(**stats),
+            "error" if stats["errors"] or stats["blocked"] else "ok")
+        return redirect(url_for("admin"))
 
     @app.route("/admin/alerts/<int:aid>/resolve", methods=["POST"])
     @admin_required

@@ -116,9 +116,20 @@ from blobs until step 4.
 
 ## Step 4 — Migrate existing blobs
 
-Run the migration script somewhere that can reach Neon + R2 — your own
-machine is fine. You need the Neon `DATABASE_URL` (Neon dashboard /
-Render env) and the same `R2_*` values, in your shell environment only:
+**Easiest: the admin button.** With R2 enabled (step 3), sign in as
+admin, open `/admin`, and click **Migrate existing packages to R2**
+under "R2 usage guard". It runs server-side with the service's own
+env vars (no secrets to copy), migrating a few packages per request
+(`POST /admin/r2-migrate`, admin + CSRF only, batch clamped to 5)
+and looping until the status line reads "0 still blob-only". Safe to
+close the tab mid-run and click again later — keyed rows are skipped
+and blobs are kept. Progress counts also appear in
+`/admin/r2-usage.json` under `migration`.
+
+Alternatively run the migration script somewhere that can reach
+Neon + R2 — your own machine is fine. You need the Neon
+`DATABASE_URL` (Neon dashboard / Render env) and the same `R2_*`
+values, in your shell environment only:
 
 ```bash
 cd bias-beat-library

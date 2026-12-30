@@ -27,7 +27,6 @@ downloads only redirect to R2 once the web service has
 R2_ENABLED=1. Nothing secret is printed.
 """
 import argparse
-import hashlib
 import os
 import sys
 
@@ -35,18 +34,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from db import DB  # noqa: E402
 from r2_guard import GuardConfig, R2Guard  # noqa: E402
-from r2_storage import R2Client, R2Config, R2Error, package_key  # noqa: E402
-
-
-def candidate_rows(db, limit=None):
-    """Rows that still have a package blob (metadata only — blob
-    bytes are loaded one row at a time during --apply)."""
-    sql = ("SELECT id, file_name, file_size, file_hash, file_r2_key,"
-           " content_type, LENGTH(file_blob) AS blob_len"
-           " FROM beatmaps WHERE file_blob IS NOT NULL ORDER BY id ASC")
-    if limit:
-        sql += f" LIMIT {int(limit)}"
-    return db.query(sql)
+from r2_migrate import candidate_rows, migrate_rows  # noqa: E402,F401
+from r2_storage import R2Client, R2Config, package_key  # noqa: E402
 
 
 def migrate(db, client=None, apply=False, limit=None, log=print, guard=None):
@@ -79,68 +68,11 @@ def migrate(db, client=None, apply=False, limit=None, log=print, guard=None):
                        else " (key computed from blob on --apply)"))
             continue
 
-        # --- apply: load this one blob, hash it, verify, then key ---
-        full = db.query_one(
-            "SELECT file_blob FROM beatmaps WHERE id = ?", (bid,))
-        blob = bytes(full["file_blob"]) if full and full["file_blob"] \
-            else None
-        del full
-        if not blob:
-            stats["errors"] += 1
-            log(f"#{bid}: ERROR blob vanished or empty; skipped")
-            continue
-        digest = hashlib.sha256(blob).hexdigest()
-        if row["file_hash"] and row["file_hash"].lower() != digest:
-            stats["errors"] += 1
-            log(f"#{bid}: ERROR stored file_hash does not match blob; "
-                "skipped (investigate before migrating this row)")
-            del blob
-            continue
-        key = package_key(digest)
+        # --- apply: shared logic in r2_migrate.migrate_rows ---
         guard = guard or R2Guard(db, GuardConfig.from_env())
-        # Guardrails: a lone verify HEAD counts Class B; an upload
-        # reserves PUT+HEAD and checks projected storage. Blocked
-        # rows keep their blob/key untouched and are reported.
-        allowed, reason = guard.reserve_head()
-        if not allowed:
-            stats["blocked"] += 1
-            log(f"#{bid}: BLOCKED by R2 guard ({reason}); skipped")
-            del blob
-            continue
-        try:
-            if client.verify_object(key, len(blob), digest):
-                stats["already_ok"] += 1
-                action = "already in R2, verified"
-            else:
-                allowed, reason = guard.reserve_write(key, len(blob))
-                if not allowed:
-                    stats["blocked"] += 1
-                    log(f"#{bid}: BLOCKED by R2 guard ({reason}); "
-                        "skipped, blob kept")
-                    del blob
-                    continue
-                client.put_object(
-                    key, blob,
-                    content_type=row["content_type"]
-                    or "application/octet-stream",
-                    sha256_hex=digest)
-                if not client.verify_object(key, len(blob), digest):
-                    raise R2Error(f"verify failed after PUT {key}")
-                stats["uploaded"] += 1
-                action = "uploaded + verified"
-        except Exception as exc:
-            stats["errors"] += 1
-            log(f"#{bid}: ERROR {exc}; file_r2_key left unchanged")
-            del blob
-            continue
-        del blob
-        # Only now — object verified in R2 — point the row at it.
-        # file_blob is deliberately untouched.
-        db.execute(
-            "UPDATE beatmaps SET file_r2_key = ?,"
-            " file_hash = COALESCE(file_hash, ?) WHERE id = ?",
-            (key, digest, bid))
-        log(f"#{bid}: {action} -> {key}")
+        sub = migrate_rows(db, client, guard, [row], log=log)
+        for k in ("already_ok", "uploaded", "errors", "blocked"):
+            stats[k] += sub[k]
     return stats
 
 

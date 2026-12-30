@@ -344,3 +344,49 @@ document.querySelectorAll(".dropzone:not([data-bulk-dropzone])").forEach(functio
     next();
   });
 })();
+
+// Admin: loop the R2 migration batch endpoint until no blob-only
+// packages remain. Each request migrates a few packages server-side
+// (PUT + verify), so progress survives even if this tab closes.
+(function () {
+  var form = document.getElementById("r2-migrate-form");
+  if (!form) return;
+  var btn = document.getElementById("r2-migrate-btn");
+  var status = document.getElementById("r2-migration-status");
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    btn.disabled = true;
+    var totals = { uploaded: 0, already_ok: 0, errors: 0, blocked: 0 };
+    function step() {
+      var body = new FormData(form);
+      body.set("format", "json");
+      fetch(form.action, { method: "POST", body: body,
+                           headers: { "Accept": "application/json" } })
+        .then(function (r) { return r.json(); })
+        .then(function (s) {
+          if (s.error) throw new Error(s.error);
+          ["uploaded", "already_ok", "errors", "blocked"].forEach(
+            function (k) { totals[k] += s[k] || 0; });
+          status.textContent = "Package migration: " + s.keyed +
+            " of " + s.total + " package(s) in R2 · " + s.remaining +
+            " still blob-only. This run: " + totals.uploaded +
+            " uploaded, " + totals.already_ok + " already in R2, " +
+            totals.errors + " errors, " + totals.blocked + " blocked.";
+          if (s.remaining > 0 && !s.errors && !s.blocked &&
+              (s.uploaded + s.already_ok) > 0) {
+            step();
+          } else {
+            btn.disabled = s.remaining === 0;
+            btn.textContent = s.remaining === 0
+              ? "All packages in R2 ✓" : "Migrate existing packages to R2";
+          }
+        })
+        .catch(function (err) {
+          status.textContent = "R2 migration stopped: " + err.message +
+            " (already-migrated packages stay migrated; safe to retry.)";
+          btn.disabled = false;
+        });
+    }
+    step();
+  });
+})();
