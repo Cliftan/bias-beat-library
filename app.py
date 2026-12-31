@@ -1353,9 +1353,14 @@ def create_app(config=None):
         player UI starts ~25% in and stops after 30 seconds, like an
         osu! preview. Only the stored audio entry is reachable.
         """
+        # Metadata + pre-cut clip only. Selecting file_blob here dragged
+        # the whole ~7 MB package out of Neon on every preview play even
+        # when the clip existed and the package was never touched — that
+        # egress is what burned the free-tier transfer allowance. The
+        # package is fetched only on the no-clip fallback below.
         bm = visible_or_404(db.query_one(
             "SELECT id, owner_id, hidden, has_audio, audio_name, audio_mime,"
-            " preview_blob, file_blob FROM beatmaps WHERE id = ?", (bid,)))
+            " preview_blob FROM beatmaps WHERE id = ?", (bid,)))
         if not bm["has_audio"] or not bm["audio_name"]:
             abort(404)
         if bm["preview_blob"]:
@@ -1365,9 +1370,12 @@ def create_app(config=None):
                 os.path.basename(bm["audio_name"]), False)
             resp.headers["Cache-Control"] = "private, max-age=3600"
             return resp
-        if not bm["file_blob"]:
+        row = db.query_one(
+            "SELECT file_blob FROM beatmaps WHERE id = ?", (bid,))
+        if not row or not row["file_blob"]:
             abort(404)
-        audio = extract_package_audio(bm["file_blob"], bm["audio_name"])
+        audio = extract_package_audio(row["file_blob"], bm["audio_name"])
+        del row
         name, mime = bm["audio_name"], bm["audio_mime"]
         del bm  # release the package blob; only the audio is served
         if audio is None:
@@ -1384,17 +1392,26 @@ def create_app(config=None):
         package. 404 (gradient fallback in the UI) when the package
         has no usable image or the boot backfill has not reached the
         row yet. Same visibility rules as preview/download."""
+        # Hash/metadata first so a 304 revalidation never pulls the
+        # image blob out of Neon; fetch the blob only on a cache miss.
         bm = visible_or_404(db.query_one(
-            "SELECT id, owner_id, hidden, cover_blob, cover_mime,"
+            "SELECT id, owner_id, hidden, cover_mime, cover_size,"
             " cover_hash FROM beatmaps WHERE id = ?", (bid,)))
-        if not bm["cover_blob"]:
+        if not bm["cover_size"] and not bm["cover_hash"]:
             abort(404)
-        etag = bm["cover_hash"] or hashlib.sha256(
-            bytes(bm["cover_blob"])).hexdigest()
-        if request.headers.get("If-None-Match", "").strip('"') == etag:
+        etag = bm["cover_hash"]
+        if etag and request.headers.get(
+                "If-None-Match", "").strip('"') == etag:
             resp = Response(status=304)
         else:
-            resp = blob_response(bm["cover_blob"],
+            row = db.query_one(
+                "SELECT cover_blob FROM beatmaps WHERE id = ?", (bid,))
+            if not row or not row["cover_blob"]:
+                abort(404)
+            if not etag:
+                etag = hashlib.sha256(
+                    bytes(row["cover_blob"])).hexdigest()
+            resp = blob_response(row["cover_blob"],
                                  bm["cover_mime"] or "image/jpeg",
                                  "cover.jpg", False)
         resp.headers["ETag"] = f'"{etag}"'

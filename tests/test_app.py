@@ -1204,6 +1204,38 @@ def test_listing_pages_never_select_file_blob(client, app):
                    for s in beatmap_selects), beatmap_selects
 
 
+def test_preview_and_cover_304_never_select_package_blob(client, app):
+    """Neon egress guard: serving a pre-cut preview clip must not drag
+    the ~7 MB file_blob out of the database (it did, on every play),
+    and a cover 304 must not pull cover_blob. Both burned the Neon
+    free-tier public transfer allowance."""
+    register(client, username="egressmapper")
+    package = make_biasbeatset(duration_ms=180000, audio=make_mp3(),
+                               audio_name="song.mp3",
+                               background=make_image())
+    bid = upload_and_publish(client, package, "egress.biasbeatset")
+    db = app.extensions["db"]
+    cover_hash = db.query_one(
+        "SELECT cover_hash FROM beatmaps WHERE id = ?", (bid,))["cover_hash"]
+    assert cover_hash
+    seen = []
+    real_query, real_query_one = db.query, db.query_one
+    db.query = lambda sql, params=(): seen.append(sql) or real_query(sql, params)
+    db.query_one = (lambda sql, params=():
+                    seen.append(sql) or real_query_one(sql, params))
+    try:
+        assert client.get(f"/beatmaps/{bid}/preview").status_code == 200
+        resp = client.get(f"/beatmaps/{bid}/cover",
+                          headers={"If-None-Match": f'"{cover_hash}"'})
+        assert resp.status_code == 304
+    finally:
+        db.query, db.query_one = real_query, real_query_one
+    selects = [s for s in seen if s.strip().upper().startswith("SELECT")]
+    assert selects
+    assert not any("file_blob" in s for s in selects), selects
+    assert not any("cover_blob" in s for s in selects), selects
+
+
 def test_bulk_upload_large_bundle_peak_memory(client, app):
     """8 packages x ~2 MB audio in one bundle zip: peak traced memory
     during processing stays near one package, not the whole bundle.
