@@ -1872,6 +1872,46 @@ def test_leaderboard_guest_and_unmatched(client, app):
                         "me": None}
 
 
+
+def test_daily_spotlight_api_matches_homepage_and_ignores_favourites(client, app):
+    """GET /api/daily-spotlight (game client) must return the exact
+    homepage hero pick: visible rows by id, ordinal(date) % count.
+    Favouriting must not move it (beta.33 client bug)."""
+    from datetime import date
+    publish_test_map(client)
+    db = app.extensions["db"]
+    rows = db.query(
+        "SELECT id, title FROM beatmaps WHERE hidden = 0 ORDER BY id ASC")
+    assert rows
+    expected = rows[date.today().toordinal() % len(rows)]
+    guest = app.test_client()
+    body = guest.get("/api/daily-spotlight").get_json()
+    assert body["date"] == date.today().isoformat()
+    assert body["beatmap"]["id"] == expected["id"]
+    assert body["beatmap"]["title"] == expected["title"]
+    assert body["beatmap"]["difficulties"]
+    # Homepage hero shows the same pick.
+    home = guest.get("/").get_data(as_text=True)
+    assert expected["title"] in home
+    # Favouriting a different map does not change the pick.
+    other = next((r for r in rows if r["id"] != expected["id"]), None)
+    if other:
+        uid = db.query_one("SELECT id FROM users LIMIT 1")["id"]
+        db.execute("INSERT INTO favourites (user_id, beatmap_id, created_at)"
+                   " VALUES (?, ?, '2027-01-01')", (uid, other["id"]))
+        again = guest.get("/api/daily-spotlight").get_json()
+        assert again["beatmap"]["id"] == expected["id"]
+    # Hidden rows are excluded from the rotation.
+    db.execute("UPDATE beatmaps SET hidden = 1 WHERE id = ?",
+               (expected["id"],))
+    visible = db.query(
+        "SELECT id FROM beatmaps WHERE hidden = 0 ORDER BY id ASC")
+    if visible:
+        exp2 = visible[date.today().toordinal() % len(visible)]
+        assert guest.get("/api/daily-spotlight").get_json(
+        )["beatmap"]["id"] == exp2["id"]
+
+
 def test_submit_best_only_rank_total_me(client, app):
     publish_test_map(client)
     token = api_token(client)

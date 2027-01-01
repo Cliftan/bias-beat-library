@@ -698,6 +698,27 @@ def create_app(config=None):
             r["difficulties"] = by_map.get(r["id"], [])
         return rows
 
+    def daily_spotlight_row(day=None):
+        """Daily Spotlight pick: rotate through visible catalog rows
+        ordered by id, index = ordinal(date) % count. Single source
+        of truth for the homepage hero AND GET /api/daily-spotlight
+        (the game client fetches it so its tile shows the same pick;
+        favourites/bias never influence it). Blob-free columns."""
+        day = day or date.today()
+        count = db.query_one(
+            "SELECT COUNT(*) AS n FROM beatmaps WHERE hidden = 0")["n"]
+        if not count:
+            return None
+        offset = day.toordinal() % count
+        row = db.query_one(
+            f"SELECT {beatmap_columns()},"
+            " (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
+            " AS fav_count FROM beatmaps b WHERE b.hidden = 0"
+            " ORDER BY b.id ASC LIMIT 1 OFFSET ?", (offset,))
+        if row:
+            attach_difficulties([row])
+        return row
+
     def insert_difficulties(beatmap_id, difficulties):
         """Store parsed difficulties incl. leaderboard score bounds.
 
@@ -1192,18 +1213,11 @@ def create_app(config=None):
         stats = db.query_one(
             "SELECT COUNT(*) AS maps, COALESCE(SUM(downloads),0) AS downloads"
             " FROM beatmaps WHERE hidden = 0")
-        # Daily Spotlight: deterministic per calendar day (same pick the
-        # game makes), blob-free columns only like every listing query.
+        # Daily Spotlight: deterministic per calendar day; the game
+        # client fetches the same pick from /api/daily-spotlight.
         spotlight = None
         if stats["maps"] and not (q or mode or category or difficulty) and page == 1:
-            offset = date.today().toordinal() % stats["maps"]
-            spotlight = db.query_one(
-                f"SELECT {beatmap_columns()},"
-                " (SELECT COUNT(*) FROM favourites f WHERE f.beatmap_id = b.id)"
-                " AS fav_count FROM beatmaps b WHERE b.hidden = 0"
-                " ORDER BY b.id ASC LIMIT 1 OFFSET ?", (offset,))
-            if spotlight:
-                attach_difficulties([spotlight])
+            spotlight = daily_spotlight_row()
         return render_template("index.html", beatmaps=rows, q=q, mode=mode,
                                category=category, difficulty=difficulty, sort=sort,
                                page=page, pages=pages, total=total, stats=stats,
@@ -2088,6 +2102,26 @@ def create_app(config=None):
             return jsonify({"error": "Not logged in."}), 401
         return jsonify({"username": user["username"],
                         "is_admin": bool(user["is_admin"])})
+
+    @app.route("/api/daily-spotlight")
+    def api_daily_spotlight():
+        """Guest-readable Daily Spotlight for the game client: the
+        exact pick the homepage hero shows today (server date)."""
+        today = date.today()
+        row = daily_spotlight_row(today)
+        if not row:
+            return jsonify({"date": today.isoformat(), "beatmap": None})
+        return jsonify({
+            "date": today.isoformat(),
+            "beatmap": {
+                "id": row["id"], "title": row["title"],
+                "artist": row["artist"],
+                "mapper_name": row["mapper_name"],
+                "difficulties": [
+                    {"name": d["name"], "keys": d["keys"],
+                     "note_count": d["note_count"]}
+                    for d in row.get("difficulties", [])],
+            }})
 
     @app.route("/api/leaderboard")
     def api_leaderboard():
